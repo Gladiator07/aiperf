@@ -382,6 +382,14 @@ class DatasetResolver:
 
         if record is None:
             return False
+        if dataset_type == CustomDatasetType.DAG_JSONL:
+            # dag_jsonl nests timing under turns; only a turn-0 absolute
+            # timestamp counts, mirroring FixedScheduleStrategy's requirement
+            # (per-turn delays exist in plain replay corpora too and cannot
+            # drive a fixed schedule on their own).
+            turns = record.get("turns") or []
+            first = turns[0] if turns and isinstance(turns[0], dict) else {}
+            return first.get("timestamp") is not None
         return record.get("timestamp") is not None or record.get("delay") is not None
 
     @staticmethod

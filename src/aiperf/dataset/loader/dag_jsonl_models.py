@@ -159,10 +159,25 @@ class DagTurn(AIPerfBaseModel):
         "Matches the unit of ``Turn.delay`` / ``TurnMetadata.delay_ms`` so "
         "the loader can pass the value through without conversion.",
     )
+    timestamp: int | float | None = Field(
+        default=None,
+        ge=0.0,
+        description="Absolute schedule timestamp in milliseconds for "
+        "``--fixed-schedule`` replay. Matches the unit of ``Turn.timestamp`` "
+        "/ ``TurnMetadata.timestamp_ms``. Mutually exclusive with a non-zero "
+        "``delay`` on the same turn: the fixed-schedule strategy would "
+        "silently prefer ``timestamp`` and drop the delay.",
+    )
 
     @model_validator(mode="after")
     def _validate_messages(self) -> "DagTurn":
         validate_chat_messages(self.messages)
+        if self.timestamp is not None and self.delay:
+            raise ValueError(
+                "timestamp and a non-zero delay cannot be set on the same "
+                "turn; use timestamp for absolute scheduling or delay for "
+                "relative scheduling, not both"
+            )
         return self
 
     @field_validator("max_tokens", mode="before")
