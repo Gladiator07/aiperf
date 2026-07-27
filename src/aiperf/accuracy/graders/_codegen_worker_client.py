@@ -246,9 +246,11 @@ class CodegenGradingWorker:
             self._start_failures += 1
         tail = await self._kill()
         _log.debug(
-            lambda: f"codegen worker fault (proven={self._worker_proven}, "
-            f"start_failures={self._start_failures}); killed + respawning next grade"
-            + (f"; stderr tail:\n{chr(10).join(tail)}" if tail else "")
+            lambda: (
+                f"codegen worker fault (proven={self._worker_proven}, "
+                f"start_failures={self._start_failures}); killed + respawning next grade"
+                + (f"; stderr tail:\n{chr(10).join(tail)}" if tail else "")
+            )
         )
 
     def _close_death_pipe(self) -> None:

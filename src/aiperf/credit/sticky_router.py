@@ -512,9 +512,11 @@ class StickyCreditRouter(CommunicationMixin):
             entry.ref_count += 1
         else:
             self.warning(
-                lambda: f"register_child_routing: parent "
-                f"{parent_correlation_id!r} has no sticky entry; "
-                f"child will not co-locate with parent's worker"
+                lambda: (
+                    f"register_child_routing: parent "
+                    f"{parent_correlation_id!r} has no sticky entry; "
+                    f"child will not co-locate with parent's worker"
+                )
             )
 
     def release_child_routing(self, parent_correlation_id: str) -> None:
