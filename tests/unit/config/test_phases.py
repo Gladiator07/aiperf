@@ -18,6 +18,7 @@ from aiperf.config.phases import (
     PoissonPhase,
     UserCentricPhase,
     get_phase_rate,
+    resolve_graph_tstar_ratio,
 )
 from aiperf.config.sweep.adaptive import SLAFilter
 from aiperf.plugin.enums import PhaseType
@@ -277,3 +278,43 @@ class TestAdaptiveScalePhaseValidation:
                     "sla": {"request_latency": {"p95": {"le": 1000}}},
                 },
             )
+
+
+class TestResolveGraphTstarRatio:
+    """The graph-IR t* resolver: unset means OFF, assignment counts."""
+
+    def _phase(self, **kwargs) -> ConcurrencyPhase:
+        return ConcurrencyPhase(
+            name="profiling", type=PhaseType.CONCURRENCY, concurrency=1, **kwargs
+        )
+
+    def test_unset_resolves_to_zero_despite_model_default(self) -> None:
+        # BasePhaseConfig's 0.75 default is AGENTIC_REPLAY-only; on the graph
+        # path an unset window is OFF.
+        phase = self._phase()
+        assert phase.trajectory_start_max_ratio == 0.75
+        assert resolve_graph_tstar_ratio(phase, "trajectory_start_max_ratio") == 0.0
+
+    def test_explicit_value_resolves_to_itself(self) -> None:
+        phase = self._phase(trajectory_start_max_ratio=0.9)
+        assert resolve_graph_tstar_ratio(phase, "trajectory_start_max_ratio") == 0.9
+
+    def test_assignment_after_construction_counts(self) -> None:
+        # Reads live ``model_fields_set``, not the construction-time
+        # ``_..._explicitly_set`` snapshot, so a later assignment is not lost.
+        phase = self._phase()
+        phase.trajectory_start_max_ratio = 1.0
+        assert phase._trajectory_start_max_ratio_explicitly_set is False
+        assert resolve_graph_tstar_ratio(phase, "trajectory_start_max_ratio") == 1.0
+
+    def test_explicit_zero_leaves_window_off(self) -> None:
+        # Both bounds, because validate_trajectory_start_range rejects an
+        # explicit max=0.0 against the 0.25 min default.
+        phase = self._phase(
+            trajectory_start_min_ratio=0.0, trajectory_start_max_ratio=0.0
+        )
+        assert resolve_graph_tstar_ratio(phase, "trajectory_start_max_ratio") == 0.0
+
+    def test_missing_field_resolves_to_zero(self) -> None:
+        phase = self._phase()
+        assert resolve_graph_tstar_ratio(phase, "no_such_ratio_field") == 0.0

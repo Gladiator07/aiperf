@@ -97,6 +97,16 @@ class RecordProcessor(PullClientMixin, BaseComponentService):
                 # processing degrades to default error-emission behavior here.
                 self._drop_agentic_overflow_records = False
 
+        # Same tolerance for graph-IR (dynamo trace) runs: GraphIRReplayStrategy
+        # already terminates the overflowed trajectory early via CreditReturn, so
+        # the overflow event is expected and must stay out of user-facing metrics
+        # while still counting toward ``total_records``.
+        from aiperf.dataset.graph.workload_detect import resolve_graph_workload
+
+        self._drop_graph_overflow_records: bool = (
+            resolve_graph_workload(self.run) is not None
+        )
+
         # DatasetConfiguredNotification (SUB) and inference results (PULL) arrive on
         # independent channels with no ordering guarantee. Gate record processing on
         # this event so processors are configured (e.g. accuracy ground truths) before
@@ -353,6 +363,18 @@ class RecordProcessor(PullClientMixin, BaseComponentService):
                 lambda r=record: (
                     f"AGENTIC_REPLAY: flagging context-overflow record as "
                     f"metrics-skip (credit={r.request_info.credit_num} "
+                    f"conv={r.request_info.conversation_id} "
+                    f"turn={r.request_info.turn_index})"
+                )
+            )
+        elif self._drop_graph_overflow_records and getattr(
+            record, "context_overflow", False
+        ):
+            metadata = metadata.model_copy(update={"context_overflow_skip": True})
+            self.debug(
+                lambda r=record: (
+                    "graph-IR: flagging context-overflow record as metrics-skip "
+                    f"(credit={r.request_info.credit_num} "
                     f"conv={r.request_info.conversation_id} "
                     f"turn={r.request_info.turn_index})"
                 )

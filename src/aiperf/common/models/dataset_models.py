@@ -93,6 +93,54 @@ class MemoryMapClientMetadata(DatasetClientMetadata):
     )
 
 
+class GraphSegmentClientMetadata(DatasetClientMetadata):
+    """Client metadata for graph unified segment-store access.
+
+    Graph runs have no conversation store: workers materialize per-node
+    payloads from the unified segment store addressed by
+    ``(trace_id, node_ordinal)``, and the TimingManager plans from the
+    graph_meta structural sidecar. Both locations travel here so no service
+    re-derives them from env conventions.
+    """
+
+    client_type: DatasetClientStoreType = DatasetClientStoreType.GRAPH_SEGMENT
+
+    store_base_path: Path = Field(
+        ...,
+        description="Base directory containing the per-benchmark "
+        "aiperf_graph_segments_<benchmark_id>/ unified store the workers open.",
+    )
+    benchmark_id: str = Field(
+        ...,
+        description="Benchmark id keying the per-run store and sidecar directories.",
+    )
+    sidecar_path: Path = Field(
+        ...,
+        description="Exact path of the graph_meta.msgpack structural sidecar "
+        "the TimingManager ingests for scheduling. Mandatory for graph runs.",
+    )
+
+
+class GraphDatasetMetadata(AIPerfBaseModel):
+    """Graph facet of the dataset structure for graph IR workloads.
+
+    Replaces the former per-trace stub conversations: the trace universe and
+    the per-node theoretical prefix-cache map are first-class here instead of
+    riding fabricated ConversationMetadata.
+    """
+
+    trace_ids: list[str] = Field(
+        default_factory=list,
+        description="Every trace id in the built graph store, in catalog order.",
+    )
+    prefix_cache_by_trace: dict[str, dict[str, list[int]]] = Field(
+        default_factory=dict,
+        description="Per-trace {node_id: [theoretical_hit_blocks, total_blocks]} "
+        "map stamped by the trie build; consumed by the records-plane "
+        "theoretical prefix-cache accumulator.",
+    )
+
+
 class Media(AIPerfBaseModel):
     """Base class for all media fields. Contains name and contents of the media data."""
 
@@ -391,6 +439,15 @@ class Turn(AIPerfBaseModel):
         "Mutually exclusive with normal turn-content fields in spirit, but no "
         "validator enforces that — loaders construct one or the other.",
     )
+    raw_payload_bytes: bytes | None = Field(
+        default=None,
+        description="Pre-serialized API request body bytes for verbatim replay. "
+        "When set, takes precedence over raw_payload: the bytes are sent to the "
+        "transport unchanged (no orjson.dumps re-encode) and recorded verbatim as "
+        "payload_bytes for ISL/raw-export. Set by the graph-IR worker bytes path "
+        "(GraphSegmentUnifiedClient.build_request_body_handles) when no content "
+        "mutation is needed; None on every other path.",
+    )
     extra_body: dict[str, Any] | None = Field(
         default=None,
         description="Non-native per-turn request-body fields (temperature, "
@@ -577,6 +634,11 @@ class DatasetMetadata(AIPerfBaseModel):
         description="Dataset-level default for how prior turns are accumulated. "
         "Set by the loader based on dataset format semantics. "
         "Individual conversations can override this via their own context_mode field.",
+    )
+    graph: GraphDatasetMetadata | None = Field(
+        default=None,
+        description="Graph facet for graph IR workloads (trace universe + "
+        "prefix-cache map); None for conversation datasets.",
     )
 
     @field_validator("default_context_mode")

@@ -38,6 +38,7 @@ from aiperf.transports.base_transports import (
     BaseTransport,
     FirstTokenCallback,
     TransportMetadata,
+    effective_streaming,
 )
 
 
@@ -186,7 +187,7 @@ class AioHttpTransport(BaseTransport):
         """
         accept = (
             "text/event-stream"
-            if request_info.model_endpoint.endpoint.streaming
+            if effective_streaming(request_info)
             else "application/json"
         )
         headers: dict[str, str] = {"Accept": accept}
@@ -238,7 +239,7 @@ class AioHttpTransport(BaseTransport):
             endpoint_metadata = plugins.get_endpoint_metadata(endpoint_info.type)
             endpoint_path = endpoint_metadata.endpoint_path
             if (
-                self.model_endpoint.endpoint.streaming
+                effective_streaming(request_info)
                 and endpoint_metadata.streaming_path is not None
             ):
                 endpoint_path = endpoint_metadata.streaming_path
@@ -325,7 +326,7 @@ class AioHttpTransport(BaseTransport):
             )
             # Pre-encoded bytes (PAYLOAD_BYTES fast path / raw payload replay)
             # are sent verbatim; dicts are encoded here.
-            if isinstance(payload, bytes):
+            if isinstance(payload, bytes | bytearray):
                 body: bytes | aiohttp.FormData = payload
             elif use_form_data:
                 body = self._build_form_data(payload)

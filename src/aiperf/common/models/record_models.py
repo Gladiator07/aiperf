@@ -1014,11 +1014,27 @@ class RequestInfo(RecordContext):
         description="Whether this is the final turn in the conversation. "
         "Used by per-conversation connection strategy to release the connection lease.",
     )
+    is_parent_final: bool | None = Field(
+        default=None,
+        description="Parent conversation had already returned its final turn at "
+        "credit-issue time; None for roots or when not determinable. Sourced from "
+        "the originating Credit.",
+    )
+    is_tree_final: bool = Field(
+        default=False,
+        description="Provably the last request this session tree will send "
+        "(conservative False when indeterminate). Sourced from the originating Credit.",
+    )
     url_index: int | None = Field(
         default=None,
         ge=0,
         description="Index of the URL to use when multiple --url values are configured. "
         "None means use the default (first) URL. Used for round-robin load balancing.",
+    )
+    stream_override: bool | None = Field(
+        default=None,
+        description="Per-request wire streaming mode for graph credits; None follows "
+        "model_endpoint.endpoint.streaming.",
     )
 
 
@@ -1088,6 +1104,12 @@ class RequestRecord(AIPerfBaseModel):
         "(InferenceX AgentX scenario, RFC section 7). Set on the worker side at "
         "response-parsing time; consumed by the ``ContextOverflowCountMetric`` "
         "aggregate counter.",
+    )
+    streamed: bool = Field(
+        default=False,
+        description="Whether this request was sent (and read) in streaming mode "
+        "on the wire; stamped by the inference client from the per-request "
+        "effective mode. False for records that never reached the transport.",
     )
     credit_drop_latency: int | None = Field(
         default=None,

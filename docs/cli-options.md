@@ -40,6 +40,10 @@ Expand a sweep config and print the resulting variations.
 
 Validate an AIPerf config file.
 
+### [`dynamo`](#aiperf-dynamo)
+
+Dynamo agent-trace tooling. Use `aiperf dynamo trace-report` to aggregate metrics from a captured trace.
+
 ### [`profile`](#aiperf-profile)
 
 Run the Profile subcommand.
@@ -292,6 +296,12 @@ Path to an AIPerf YAML config to validate.
 
 <hr/>
 
+## `aiperf dynamo`
+
+Dynamo agent-trace tooling. Use `aiperf dynamo trace-report` to aggregate metrics from a captured trace.
+
+<hr/>
+
 ## `aiperf profile`
 
 Run the Profile subcommand.
@@ -519,6 +529,11 @@ For weka_trace inputs, emit Turn.delay using only the recorded per-request `thin
 Maximum peak prompt+output context length (tokens) per Weka root trace. Weka loaders (--custom-dataset-type weka_trace or a weka --public-dataset) drop whole traces whose *recorded* peak exceeds this ceiling at load time (filter-then-cap before --num-dataset-entries). Not a DatasetManager tokenize filter; rejected for non-Weka formats.
 <br/>_Constraints: ≥ 1_
 
+#### `--graph-format` `<str>`
+
+Select the recorded-graph format for `--input-file`, overriding graph-adapter auto-detection. Registered names: `dynamo_trace`. Requires `--input-file`. Independent of `--custom-dataset-type` (that selects a custom dataset loader; this selects a graph adapter).
+<br/>_Choices: [`dynamo_trace`]_
+
 #### `--dataset-sampling-strategy` `<str>`
 
 Strategy for selecting entries from dataset during benchmarking. `sequential`: Iterate through dataset in order, wrapping to start after end. `random`: Randomly sample with replacement (entries may repeat before all are used). `shuffle`: Shuffle dataset and iterate without replacement, re-shuffling after exhaustion. Default behavior depends on dataset type (e.g., `sequential` for traces, `shuffle` for synthetic).
@@ -526,7 +541,7 @@ Strategy for selecting entries from dataset during benchmarking. `sequential`: I
 
 #### `--allow-dataset-wrap`, `--no-allow-dataset-wrap`
 
-Allow weka/agentic replay to wrap (reuse distinct eligible traces across concurrency lanes) when concurrency exceeds the loaded pool. Defaults to False: over-subscription fails unless wrapping is explicitly enabled.
+Allow graph-plane dataset selection to wrap (reuse the finite trace pool) when `--request-count` exceeds the number of eligible traces. `--allow-dataset-wrap` forces wrapping on; `--no-allow-dataset-wrap` forces it off. Unset (the default, None) defers to a derived default computed at resolution time and surfaced on `run.resolved.allow_dataset_wrap`. Applies to graph-adapter workloads; ignored by synthetic/public datasets.
 
 #### `--random-seed` `<int>`
 
@@ -1009,6 +1024,11 @@ Maximum input sequence length for filtering. Traces with input_length > max_isl 
 
 Maximum output sequence length cap for top-level (parent) turns. Turns with output_length > max_osl are capped to max_osl. Subagent child turns are intentionally uncapped so their decode load stays faithful; flat-chain sidecars still honor the cap.
 <br/>_Constraints: ≥ 1_
+
+#### `--synthesis-idle-gap-cap` `<float>`
+
+Per-trace idle-gap cap (seconds) for recorded graph (`dynamo_trace`) replay. Recorded inter-request idle gaps longer than this are compressed to the cap so a recorded multi-hour gap does not park the replay. Defaults to 60s when unset. Ignored by non-graph datasets.
+<br/>_Constraints: ≥ 0.0_
 
 ### Load Generator
 
@@ -1810,7 +1830,7 @@ Explore AIPerf plugins: aiperf plugins [category] [type]
 #### `--category` `<str>`
 
 Category to explore.
-<br/>_Choices: [`accumulator`, `accuracy_benchmark`, `accuracy_grader`, `analyzer`, `api_router`, `arrival_pattern`, `communication`, `communication_client`, `console_exporter`, `convergence_criterion`, `custom_dataset_loader`, `data_exporter`, `dataset_backing_store`, `dataset_client_store`, `dataset_composer`, `dataset_sampler`, `endpoint`, `gpu_telemetry_collector`, `plot`, `public_dataset_loader`, `ramp`, `record_observer`, `record_processor`, `search_planner`, `search_recipe`, `search_recipe_post_process`, `service`, `service_manager`, `spec_decode_adapter`, `stream_exporter`, `timing_strategy`, `transport`, `ui`, `url_selection_strategy`, `zmq_proxy`]_
+<br/>_Choices: [`accumulator`, `accuracy_benchmark`, `accuracy_grader`, `analyzer`, `api_router`, `arrival_pattern`, `communication`, `communication_client`, `console_exporter`, `convergence_criterion`, `custom_dataset_loader`, `data_exporter`, `dataset_backing_store`, `dataset_client_store`, `dataset_composer`, `dataset_sampler`, `endpoint`, `gpu_telemetry_collector`, `graph_adapter`, `plot`, `public_dataset_loader`, `ramp`, `record_observer`, `record_processor`, `search_planner`, `search_recipe`, `search_recipe_post_process`, `service`, `service_manager`, `spec_decode_adapter`, `stream_exporter`, `timing_strategy`, `transport`, `ui`, `url_selection_strategy`, `zmq_proxy`]_
 
 #### `--name` `<str>`
 
@@ -2049,6 +2069,11 @@ For weka_trace inputs, emit Turn.delay using only the recorded per-request `thin
 Maximum peak prompt+output context length (tokens) per Weka root trace. Weka loaders (--custom-dataset-type weka_trace or a weka --public-dataset) drop whole traces whose *recorded* peak exceeds this ceiling at load time (filter-then-cap before --num-dataset-entries). Not a DatasetManager tokenize filter; rejected for non-Weka formats.
 <br/>_Constraints: ≥ 1_
 
+#### `--graph-format` `<str>`
+
+Select the recorded-graph format for `--input-file`, overriding graph-adapter auto-detection. Registered names: `dynamo_trace`. Requires `--input-file`. Independent of `--custom-dataset-type` (that selects a custom dataset loader; this selects a graph adapter).
+<br/>_Choices: [`dynamo_trace`]_
+
 #### `--dataset-sampling-strategy` `<str>`
 
 Strategy for selecting entries from dataset during benchmarking. `sequential`: Iterate through dataset in order, wrapping to start after end. `random`: Randomly sample with replacement (entries may repeat before all are used). `shuffle`: Shuffle dataset and iterate without replacement, re-shuffling after exhaustion. Default behavior depends on dataset type (e.g., `sequential` for traces, `shuffle` for synthetic).
@@ -2056,7 +2081,7 @@ Strategy for selecting entries from dataset during benchmarking. `sequential`: I
 
 #### `--allow-dataset-wrap`, `--no-allow-dataset-wrap`
 
-Allow weka/agentic replay to wrap (reuse distinct eligible traces across concurrency lanes) when concurrency exceeds the loaded pool. Defaults to False: over-subscription fails unless wrapping is explicitly enabled.
+Allow graph-plane dataset selection to wrap (reuse the finite trace pool) when `--request-count` exceeds the number of eligible traces. `--allow-dataset-wrap` forces wrapping on; `--no-allow-dataset-wrap` forces it off. Unset (the default, None) defers to a derived default computed at resolution time and surfaced on `run.resolved.allow_dataset_wrap`. Applies to graph-adapter workloads; ignored by synthetic/public datasets.
 
 #### `--random-seed` `<int>`
 
@@ -2539,6 +2564,11 @@ Maximum input sequence length for filtering. Traces with input_length > max_isl 
 
 Maximum output sequence length cap for top-level (parent) turns. Turns with output_length > max_osl are capped to max_osl. Subagent child turns are intentionally uncapped so their decode load stays faithful; flat-chain sidecars still honor the cap.
 <br/>_Constraints: ≥ 1_
+
+#### `--synthesis-idle-gap-cap` `<float>`
+
+Per-trace idle-gap cap (seconds) for recorded graph (`dynamo_trace`) replay. Recorded inter-request idle gaps longer than this are compressed to the cap so a recorded multi-hour gap does not park the replay. Defaults to 60s when unset. Ignored by non-graph datasets.
+<br/>_Constraints: ≥ 0.0_
 
 ### Load Generator
 

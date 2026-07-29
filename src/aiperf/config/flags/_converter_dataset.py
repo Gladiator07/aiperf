@@ -288,6 +288,8 @@ def _flat_dataset_fields(cli: CLIConfig) -> dict[str, Any]:
             out[key] = value
     if _set(cli, "dataset_filters"):
         out["filters"] = _parse_dataset_filters(cli.dataset_filters)
+    if _set(cli, "graph_format") and cli.graph_format is not None:
+        out["graph_format"] = cli.graph_format
     # --hf-weka-dataset alone auto-selects --public-dataset weka_hf (docs +
     # PublicDataset._validate_weka_hf expect the pairing).
     if "hf_weka_dataset" in out and "dataset" not in out:
@@ -325,7 +327,9 @@ def _resolve_entries(cli: CLIConfig) -> int | None:
          conversations (the runner recycles them to fill request_count).
       3. ``cli.request_count`` (explicitly set) — fallback so a single
          ``--request-count N`` invocation produces ``N`` unique entries when
-         the user did not pin the conversation count separately.
+         the user did not pin the conversation count separately. Skipped for
+         file datasets: a file dataset draws its corpus from the input file;
+         ``--request-count`` only recycles that corpus and must not cap it.
 
     Returns None when none was explicitly set. The caller MUST omit the
     ``entries`` key from the output dict in that case so the dataset class's
@@ -345,7 +349,8 @@ def _resolve_entries(cli: CLIConfig) -> int | None:
         if isinstance(v, list):
             return max(v) if v else None
         return v
-    if "request_count" in s:
+    is_file_dataset = bool(cli.input_file) and not cli.public_dataset
+    if "request_count" in s and not is_file_dataset:
         v = cli.request_count
         if isinstance(v, list):
             return max(v) if v else None
@@ -470,7 +475,10 @@ def _apply_synthesis(d: dict[str, Any], cli: CLIConfig) -> None:
         ("synthesis_output_len_multiplier", "output_len_multiplier"),
         ("synthesis_max_isl", "max_isl"),
         ("synthesis_max_osl", "max_osl"),
+        ("max_context_length", "max_context_length"),
         ("allow_dataset_wrap", "allow_dataset_wrap"),
+        ("prompt_corpus", "corpus"),
+        ("synthesis_idle_gap_cap", "idle_gap_cap_seconds"),
     ):
         if cli_attr in set_fields:
             value = getattr(cli, cli_attr)

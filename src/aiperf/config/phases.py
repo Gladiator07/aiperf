@@ -386,11 +386,14 @@ class BasePhaseConfig(AdaptiveScalePhaseMixin, BaseConfig):
     _burst_phase_starts_explicitly_set: bool = False
     _system_idle_gap_cap_seconds_explicitly_set: bool = False
 
-    # Subclasses set False to opt out (e.g. FixedSchedulePhase, where the
-    # stop condition is inferred from the dataset). Otherwise CLI users
-    # get autodefaults applied in the CLI->YAML converter (see
-    # ``aiperf.config.flags._converter_profiling``); YAML users must be
-    # explicit.
+    # Subclasses set False to opt out (e.g. FixedSchedulePhase, where the stop
+    # condition is inferred from the trace dataset). The required-stop check
+    # itself is NOT enforced here -- a phase alone cannot see its dataset's
+    # graph-ness. It lives in
+    # ``aiperf.config.resolution.predicates.check_phase_dataset_compatibility``
+    # (run from ``BenchmarkConfig``), which exempts graph workloads: a bare
+    # graph run infers a single-corpus-pass stop from the loaded corpus, just
+    # as FixedSchedulePhase infers its stop from the trace.
     _stop_condition_required: ClassVar[bool] = True
     _windows_reserved_phase_names: ClassVar[frozenset[str]] = frozenset(
         {"CON", "PRN", "AUX", "NUL"}
@@ -436,16 +439,6 @@ class BasePhaseConfig(AdaptiveScalePhaseMixin, BaseConfig):
             )
         if self.exclude_from_results != required:
             self.exclude_from_results = required
-        if (
-            self._stop_condition_required
-            and self.requests is None
-            and self.duration is None
-            and self.sessions is None
-        ):
-            raise ValueError(
-                f"Phase '{self.name}': at least one of "
-                "'requests', 'duration', or 'sessions' must be specified"
-            )
         if (
             self.prefill_concurrency is not None
             and self.concurrency is not None
@@ -716,6 +709,37 @@ PhaseConfig = Annotated[
     | FixedSchedulePhase,
     Discriminator("type"),
 ]
+
+
+def resolve_graph_tstar_ratio(phase: BasePhaseConfig, field: str) -> float:
+    """Resolve one t* bound for the graph-IR path, unset meaning 0.0.
+
+    ``BasePhaseConfig`` gives ``trajectory_start_{min,max}_ratio`` non-zero
+    AGENTIC_REPLAY defaults (0.25 / 0.75). The graph-IR path has different
+    semantics: an unset window is OFF (full native replay), so only a value
+    something deliberately supplied counts -- a user flag, a YAML phase, or a
+    scenario auto-fill. A phase type lacking the field resolves to 0.0.
+
+    ``model_fields_set`` is the source of truth, NOT the
+    ``_..._explicitly_set`` flags: those are construction-time snapshots taken
+    by :meth:`BasePhaseConfig._record_agentic_explicit_set_flags` and go stale
+    the moment anything assigns the field (pydantic keeps ``model_fields_set``
+    current, the snapshot does not). They also answer a DIFFERENT question --
+    the scenario validator needs "did the user set this before I ran?", which
+    must stay frozen so its conflict check does not fire against its own
+    auto-fills. This asks "is the value deliberate?", so it reads live state and
+    the two subsystems do not share one flag.
+
+    Lives here, next to the field, because BOTH graph planes must resolve it by
+    the SAME rule: the build-side slot gate
+    (``dataset.graph.workload_detect._resolve_graph_tstar_max_ratio``) and the
+    dispatch-side strategy (``timing.config.from_run``). Reading the raw value
+    on one side and this helper on the other makes the two planes disagree on
+    whether the window is engaged -- the gate arms while dispatch replays cold.
+    """
+    if field not in phase.model_fields_set:
+        return 0.0
+    return getattr(phase, field, None) or 0.0
 
 
 def get_phase_rate(phase: BasePhaseConfig) -> float | None:

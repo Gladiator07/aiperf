@@ -90,6 +90,14 @@
         "$ref": "#/$defs/PublicDatasetLoaderPlugin"
       }
     },
+    "graph_adapter": {
+      "title": "Graph Adapter Plugins",
+      "type": "object",
+      "description": "Graph adapters convert third-party trace/log files into the canonical\nParsedGraph used by the graph benchmark mode. Each adapter exposes\ncan_load(path) for format detection and parse(path, ctx) for full\nconversion, where ctx is an optional GraphParseContext of run-derived\nknobs; adapters forward a ctx field only when it is set, so a ctx-less\nparse keeps the protocol-default entry behavior. Selected by\n`--graph-format` or auto-detected from file extension + content sniff.\nDetection ordering (when multiple adapters' can_load() return True for\nthe same file) comes from each plugin's metadata `detection_priority`\nfield.",
+      "additionalProperties": {
+        "$ref": "#/$defs/GraphAdapterPlugin"
+      }
+    },
     "endpoint": {
       "title": "Endpoint Plugins",
       "type": "object",
@@ -894,6 +902,47 @@
       ],
       "title": "Public Dataset Loader Plugin",
       "description": "Public dataset loaders fetch shared benchmark datasets without requiring a local file.\nSupports HTTP-downloaded and HuggingFace-hosted datasets.\nOne-to-one mapping: selected based on --public-dataset configuration."
+    },
+    "GraphAdapterPlugin": {
+      "type": "object",
+      "properties": {
+        "class": {
+          "description": "Python class that implements this plugin entry. Use 'module.path:ClassName' format, e.g., 'aiperf.endpoints.openai_chat:ChatEndpoint'.",
+          "title": "Class",
+          "type": "string"
+        },
+        "description": {
+          "default": "",
+          "description": "Brief explanation of what this plugin type does and when to use it.",
+          "title": "Description",
+          "type": "string"
+        },
+        "priority": {
+          "default": 0,
+          "description": "Conflict resolution priority. When multiple packages register the same type name, the one with higher priority wins. Use 0 for normal plugins, higher values to override built-in implementations.",
+          "title": "Priority",
+          "type": "integer"
+        },
+        "metadata": {
+          "description": "Metadata for graph_adapter plugins.\n\nReferenced by: categories.yaml graph_adapter.metadata_class",
+          "properties": {
+            "detection_priority": {
+              "default": 0,
+              "description": "Detection-order priority for registered graph adapters. Higher values run first when multiple adapters' can_load() return True for the same file; configure concrete priorities in plugins.yaml.",
+              "minimum": 0,
+              "title": "Detection Priority",
+              "type": "integer"
+            }
+          },
+          "title": "GraphAdapterMetadata",
+          "type": "object"
+        }
+      },
+      "required": [
+        "class"
+      ],
+      "title": "Graph Adapter Plugin",
+      "description": "Graph adapters convert third-party trace/log files into the canonical\nParsedGraph used by the graph benchmark mode. Each adapter exposes\ncan_load(path) for format detection and parse(path, ctx) for full\nconversion, where ctx is an optional GraphParseContext of run-derived\nknobs; adapters forward a ctx field only when it is set, so a ctx-less\nparse keeps the protocol-default entry behavior. Selected by\n`--graph-format` or auto-detected from file extension + content sniff.\nDetection ordering (when multiple adapters' can_load() return True for\nthe same file) comes from each plugin's metadata `detection_priority`\nfield."
     },
     "EndpointPlugin": {
       "type": "object",

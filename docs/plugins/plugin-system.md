@@ -100,7 +100,7 @@ for entry, cls in plugins.iter_all(PluginType.ENDPOINT):
 
 ## Plugin Categories
 
-AIPerf supports 34 plugin categories organized by function, including `api_router` and `public_dataset_loader`:
+AIPerf supports 36 plugin categories organized by function, including `api_router` and `public_dataset_loader`:
 
 ### Timing Categories
 
@@ -120,6 +120,19 @@ AIPerf supports 34 plugin categories organized by function, including `api_route
 | `dataset_composer` | `ComposerType` | Dataset generation (synthetic, custom, rankings) |
 | `custom_dataset_loader` | `CustomDatasetType` | JSONL format loaders |
 | `public_dataset_loader` | `PublicDatasetType` | Shared benchmark dataset fetchers (HTTP, HuggingFace) |
+| `graph_adapter` | `GraphAdapterType` | Trace/log-to-`ParsedGraph` converters for graph benchmark mode (dynamo) |
+
+Graph adapters implement `GraphAdapterProtocol`
+(`src/aiperf/dataset/graph/adapters/protocols.py`): `can_load(path)` is a cheap
+extension + content sniff for auto-detection (ties broken by the metadata
+`detection_priority`, higher wins), and `parse(path, ctx)` does the full
+conversion. `ctx` is an optional `GraphParseContext` carrying run-derived parse
+knobs (content seed, tokenizer, corpus, idle-gap cap, dispatch defaults, ...);
+each adapter maps only the fields it consumes and forwards a field ONLY when it
+is set, so a ctx-less `parse(path)` stays byte-equal to the protocol-default
+entry and a partial ctx never clobbers a non-`None` entry default. Adapters may
+raise adapter-specific `ValueError` subclasses; the parser layer wraps them
+into `GraphParseError`.
 
 ### Endpoint and Transport Categories
 
@@ -316,6 +329,7 @@ Category-specific metadata is validated against Pydantic models in `aiperf.plugi
 | `PlotMetadata` | `display_name`, `category` |
 | `ServiceMetadata` | `required`, `auto_start`, `disable_gc`, `replicable` |
 | `GPUTelemetryCollectorMetadata` | `is_local` |
+| `GraphAdapterMetadata` | `detection_priority` |
 
 ## CLI Commands
 

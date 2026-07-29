@@ -56,6 +56,7 @@ INPUT_FIELDS: frozenset[str] = frozenset(
         "headers",
         "hf_dataset_subset",
         "hf_weka_dataset",
+        "graph_format",
         "ignore_trace_delays",
         "max_context_length",
         "public_dataset",
@@ -128,6 +129,7 @@ INPUT_FIELDS: frozenset[str] = frozenset(
         "synthesis_output_len_multiplier",
         "synthesis_max_isl",
         "synthesis_max_osl",
+        "synthesis_idle_gap_cap",
     }
 )
 

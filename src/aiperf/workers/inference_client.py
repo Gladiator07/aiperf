@@ -21,6 +21,7 @@ from aiperf.common.models import (
 from aiperf.common.redact import redact_headers
 from aiperf.plugin import plugins
 from aiperf.plugin.enums import PluginType, TransportType
+from aiperf.transports.base_transports import effective_streaming
 
 if TYPE_CHECKING:
     from aiperf.transports.base_transports import FirstTokenCallback
@@ -118,7 +119,12 @@ class InferenceClient(AIPerfLifecycleMixin):
             formatted_payload: dict[str, Any] | bytes = request_info.payload_bytes
         else:
             current_turn = request_info.turns[-1] if request_info.turns else None
-            if current_turn and current_turn.raw_payload is not None:
+            if current_turn and current_turn.raw_payload_bytes is not None:
+                # Graph bytes path: the body was serialized once from mmap
+                # slices at materialize time. Sent verbatim -- re-dumping it
+                # would corrupt payload_bytes for raw-export.
+                formatted_payload = current_turn.raw_payload_bytes
+            elif current_turn and current_turn.raw_payload is not None:
                 formatted_payload = current_turn.raw_payload
             else:
                 formatted_payload = self.endpoint.format_payload(request_info)
@@ -210,6 +216,10 @@ class InferenceClient(AIPerfLifecycleMixin):
         if self.is_trace_enabled and request_info.turns:
             self.trace(f"Calling inference API for turn: {request_info.turns[-1]}")
         record = await self._send_request_internal(request_info, first_token_callback)
+        # Stamp the per-request effective wire mode as ground truth before the
+        # downcast in _finalize_request_record. This holds even for error
+        # records: a mid-stream failure was still a streamed send.
+        record.streamed = effective_streaming(request_info)
         # Redact sensitive headers on the request_info now that the transport has
         # consumed them.  This prevents raw credentials from flowing back through
         # ZMQ messages (which are TRACE-logged as serialised JSON / repr).

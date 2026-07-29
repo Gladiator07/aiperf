@@ -81,6 +81,7 @@ from aiperf.plugin.enums import (
     DatasetSamplingStrategy,
     EndpointType,
     GPUTelemetryCollectorType,
+    GraphAdapterType,
     PublicDatasetType,
     SearchPlannerType,
     TransportType,
@@ -650,6 +651,21 @@ class CLIConfig(BaseConfig):
         ),
     ] = None
 
+    graph_format: Annotated[
+        GraphAdapterType | None,
+        Field(
+            description="Select the recorded-graph format for `--input-file`, "
+            "overriding graph-adapter auto-detection. Registered names: "
+            "`dynamo_trace`. Requires `--input-file`. Independent of "
+            "`--custom-dataset-type` (that selects a custom dataset loader; this "
+            "selects a graph adapter).",
+        ),
+        CLIParameter(
+            name=("--graph-format",),
+            group=Groups.INPUT,
+        ),
+    ] = None
+
     dataset_sampling_strategy: Annotated[
         DatasetSamplingStrategy | None,
         Field(
@@ -666,19 +682,21 @@ class CLIConfig(BaseConfig):
     ] = None
 
     allow_dataset_wrap: Annotated[
-        bool,
+        bool | None,
         Field(
-            description="Allow weka/agentic replay to wrap (reuse distinct eligible "
-            "traces across concurrency lanes) when concurrency exceeds the loaded "
-            "pool. Defaults to False: over-subscription fails unless wrapping is "
-            "explicitly enabled.",
+            description="Allow graph-plane dataset selection to wrap (reuse the finite "
+            "trace pool) when `--request-count` exceeds the number of eligible traces. "
+            "`--allow-dataset-wrap` forces wrapping on; `--no-allow-dataset-wrap` forces "
+            "it off. Unset (the default, None) defers to a derived default computed at "
+            "resolution time and surfaced on `run.resolved.allow_dataset_wrap`. Applies "
+            "to graph-adapter workloads; ignored by synthetic/public datasets.",
         ),
         CLIParameter(
             name=("--allow-dataset-wrap",),
             group=Groups.INPUT,
             negative="--no-allow-dataset-wrap",
         ),
-    ] = False
+    ] = None
 
     random_seed: Annotated[
         int | None,
@@ -1912,6 +1930,19 @@ class CLIConfig(BaseConfig):
             ),
         ),
         CLIParameter(name=("--synthesis-max-osl",), group=Groups.SYNTHESIS),
+    ] = None
+
+    synthesis_idle_gap_cap: Annotated[
+        float | None,
+        Field(
+            default=None,
+            ge=0.0,
+            description="Per-trace idle-gap cap (seconds) for recorded graph "
+            "(`dynamo_trace`) replay. Recorded inter-request idle gaps longer "
+            "than this are compressed to the cap so a recorded multi-hour gap does not park "
+            "the replay. Defaults to 60s when unset. Ignored by non-graph datasets.",
+        ),
+        CLIParameter(name=("--synthesis-idle-gap-cap",), group=Groups.SYNTHESIS),
     ] = None
 
     ##############################################################################
