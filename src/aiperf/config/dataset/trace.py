@@ -124,7 +124,9 @@ class SynthesisConfig(BaseConfig):
             "an explicit True/False here is the raw user intent carried verbatim so the "
             "resolver can distinguish unset from explicit. Consumed by both the graph-IR "
             "replay strategy and the agentic-replay trajectory source (via "
-            "`TimingConfig.from_run`); ignored by synthetic/public datasets.",
+            "`TimingConfig.from_run`); ignored by synthetic/public datasets. An active "
+            "cache-bust target also permits repeated agentic traces by keeping traffic "
+            "distinct.",
         ),
     ]
 

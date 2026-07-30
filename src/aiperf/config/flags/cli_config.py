@@ -693,7 +693,8 @@ class CLIConfig(BaseConfig):
             "it off. Unset (the default, None) defers to a derived default computed at "
             "resolution time and surfaced on `run.resolved.allow_dataset_wrap`. Consumed "
             "by both the graph-IR replay strategy and the agentic-replay trajectory "
-            "source; ignored by synthetic/public datasets.",
+            "source; ignored by synthetic/public datasets. An active cache-bust target "
+            "also permits repeated agentic traces by keeping traffic distinct.",
         ),
         CLIParameter(
             name=("--allow-dataset-wrap",),

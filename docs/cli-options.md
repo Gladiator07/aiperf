@@ -541,7 +541,7 @@ Strategy for selecting entries from dataset during benchmarking. `sequential`: I
 
 #### `--allow-dataset-wrap`, `--no-allow-dataset-wrap`
 
-Allow trace-replay dataset selection to wrap (reuse the finite trace pool) when the requested load exceeds the number of eligible traces. `--allow-dataset-wrap` forces wrapping on; `--no-allow-dataset-wrap` forces it off. Unset (the default, None) defers to a derived default computed at resolution time and surfaced on `run.resolved.allow_dataset_wrap`. Consumed by both the graph-IR replay strategy and the agentic-replay trajectory source; ignored by synthetic/public datasets.
+Allow trace-replay dataset selection to wrap (reuse the finite trace pool) when the requested load exceeds the number of eligible traces. `--allow-dataset-wrap` forces wrapping on; `--no-allow-dataset-wrap` forces it off. Unset (the default, None) defers to a derived default computed at resolution time and surfaced on `run.resolved.allow_dataset_wrap`. Consumed by both the graph-IR replay strategy and the agentic-replay trajectory source; ignored by synthetic/public datasets. An active cache-bust target also permits repeated agentic traces by keeping traffic distinct.
 
 #### `--random-seed` `<int>`
 
@@ -2081,7 +2081,7 @@ Strategy for selecting entries from dataset during benchmarking. `sequential`: I
 
 #### `--allow-dataset-wrap`, `--no-allow-dataset-wrap`
 
-Allow trace-replay dataset selection to wrap (reuse the finite trace pool) when the requested load exceeds the number of eligible traces. `--allow-dataset-wrap` forces wrapping on; `--no-allow-dataset-wrap` forces it off. Unset (the default, None) defers to a derived default computed at resolution time and surfaced on `run.resolved.allow_dataset_wrap`. Consumed by both the graph-IR replay strategy and the agentic-replay trajectory source; ignored by synthetic/public datasets.
+Allow trace-replay dataset selection to wrap (reuse the finite trace pool) when the requested load exceeds the number of eligible traces. `--allow-dataset-wrap` forces wrapping on; `--no-allow-dataset-wrap` forces it off. Unset (the default, None) defers to a derived default computed at resolution time and surfaced on `run.resolved.allow_dataset_wrap`. Consumed by both the graph-IR replay strategy and the agentic-replay trajectory source; ignored by synthetic/public datasets. An active cache-bust target also permits repeated agentic traces by keeping traffic distinct.
 
 #### `--random-seed` `<int>`
 
