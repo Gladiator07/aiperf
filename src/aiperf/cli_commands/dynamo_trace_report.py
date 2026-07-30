@@ -25,12 +25,16 @@ Corpus percentiles pool RAW samples rather than reducing the per-session
 percentiles, because a median-of-medians is a different, weaker statistic that
 cannot be corrected after the per-session reduction has run.
 
-The replay block hashes drive a prefix analysis mirroring
-`synthesis.prefix_analyzer`: a theoretical infinite-cache hit rate (fraction of
-leading blocks already seen anywhere in the trace), the count of blocks shared
-across sessions, and the share of per-session hash entries that global dedup
-removes. The recorded `kv_hit_rate` mean is printed next to the theoretical
-rate so the two can be compared directly.
+The replay block hashes drive a prefix analysis over the SAME shared accounting
+the live replay path stamps onto the IR
+(`segment_ir.prefix_cache.compute_causal_prefix_hits`): records are consumed in
+ARRIVAL order (`request_received_ms`) and a leading block counts as a hit only
+once the request that produced it has FINISHED, so the ceiling never credits a
+block that did not physically exist yet. Reported alongside are the count of
+blocks shared across sessions and the share of per-session hash entries that
+global dedup removes. The recorded `kv_hit_rate` mean is printed next to the
+theoretical rate so the two can be compared directly -- the remaining gap is
+eviction plus routing, which an infinite shared cache does not model.
 
 Replay-only records (no `agent_context`) carry no session identity and are
 skipped with a counter, reported as a share of every record seen -- that share
@@ -62,6 +66,10 @@ from aiperf.dataset.graph.adapters.dynamo.trace_reader import (
     AgentTraceRecord,
     iter_session_records,
     resolve_parent,
+)
+from aiperf.dataset.graph.segment_ir.prefix_cache import (
+    CausalRequest,
+    compute_causal_prefix_hits,
 )
 
 OutFormat = Literal["json", "table", "csv"]
@@ -154,8 +162,13 @@ class _CorpusAggregate:
     """Block hashes observed under more than one session id."""
     per_session_hash_entries: int = 0
     """Sum over sessions of that session's distinct-hash count."""
-    hit_rates: list[float] = field(default_factory=list)
-    """Per-record theoretical infinite-cache hit rates (see `_fold_replay`)."""
+    causal_requests: list[CausalRequest] = field(default_factory=list)
+    """Per-record blocks + recorded [start, end], for the causal hit accounting.
+
+    Buffered rather than folded streaming: the hit rate needs the capture in
+    ARRIVAL order, and file order is COMPLETION order (they differ under
+    concurrency), so no streaming fold can produce it.
+    """
     replay_records: int = 0
     """Records carrying replay metadata."""
     block_sizes: set[int] = field(default_factory=set)
@@ -286,13 +299,15 @@ def _record_metrics(agg: _SessionAggregate, rec: AgentTraceRecord) -> None:
         agg.unique_hashes.update(rec.request.replay.input_sequence_hashes)
 
 
-def _fold_corpus(corpus: _CorpusAggregate, rec: AgentTraceRecord, sid: str) -> None:
+def _fold_corpus(
+    corpus: _CorpusAggregate, rec: AgentTraceRecord, sid: str, end_ms: int
+) -> None:
     """Fold one record's raw metric samples and replay hashes into the corpus.
 
-    The hit rate uses dynamo's algorithm (the same one
-    `synthesis.prefix_analyzer` applies to mooncake traces): the hit fraction
-    is the index of the FIRST block hash not yet seen anywhere in the trace,
-    over the record's block count -- i.e. a prefix hit under an infinite cache.
+    Cross-session sharing facts are folded streaming (they are order-free). The
+    per-record hit rate is NOT computed here: it needs the whole capture in
+    ARRIVAL order under causal availability, so each record's blocks and its
+    recorded [start, end] interval are buffered for `_build_corpus_stats`.
     """
     for f in _NUMERIC_FIELDS:
         v = getattr(rec.request, f, None)
@@ -308,12 +323,17 @@ def _fold_corpus(corpus: _CorpusAggregate, rec: AgentTraceRecord, sid: str) -> N
     if not hashes:
         return
 
-    first_unseen = len(hashes)
-    for idx, h in enumerate(hashes):
-        if h not in corpus.hash_first_owner:
-            first_unseen = idx
-            break
-    corpus.hit_rates.append(first_unseen / len(hashes))
+    # Dynamo stamps the record at completion, so `request_received_ms` is the
+    # arrival. Fall back to the completion time when it is absent: the record
+    # then has a zero-width interval and behaves like the order-only bound.
+    start_ms = rec.request.request_received_ms
+    corpus.causal_requests.append(
+        CausalRequest(
+            hash_ids=hashes,
+            start=float(start_ms if start_ms is not None else end_ms),
+            end=float(end_ms),
+        )
+    )
 
     for h in hashes:
         owner = corpus.hash_first_owner.get(h)
@@ -330,6 +350,14 @@ def _build_corpus_stats(
     per_session_entries = sum(len(a.unique_hashes) for a in aggs.values())
     distinct = len(corpus.hash_first_owner)
     dedup_ratio = 1.0 - (distinct / per_session_entries) if per_session_entries else 0.0
+    hit_rates = [
+        hit / len(req.hash_ids)
+        for req, hit in zip(
+            corpus.causal_requests,
+            compute_causal_prefix_hits(corpus.causal_requests),
+            strict=True,
+        )
+    ]
     return CorpusStats(
         request_count=sum(a.request_count for a in aggs.values()),
         session_count=len(aggs),
@@ -338,10 +366,8 @@ def _build_corpus_stats(
         distinct_hashes=distinct,
         shared_hashes=len(corpus.shared_hashes),
         cross_session_dedup_ratio=dedup_ratio,
-        theoretical_hit_rate=(
-            sum(corpus.hit_rates) / len(corpus.hit_rates) if corpus.hit_rates else 0.0
-        ),
-        hit_rate_stats=_percentiles(corpus.hit_rates),
+        theoretical_hit_rate=(sum(hit_rates) / len(hit_rates) if hit_rates else 0.0),
+        hit_rate_stats=_percentiles(hit_rates),
         block_sizes=sorted(corpus.block_sizes),
     )
 
@@ -444,7 +470,7 @@ def aggregate_by_session(
         _record_parent(agg, resolve_parent(ctx))
         _record_workers(agg, rec)
         _record_metrics(agg, rec)
-        _fold_corpus(corpus, rec, ctx.session_id)
+        _fold_corpus(corpus, rec, ctx.session_id, rec.event_time_unix_ms)
     _count_children(aggs)
     return SessionTraceReport(
         rows=[_to_dict(aggs[k]) for k in sorted(aggs)],

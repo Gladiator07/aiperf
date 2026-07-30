@@ -5,8 +5,10 @@
 ``hash_id_scope: "local"`` means one hash namespace per trace file, so a block
 first sent by ANY conversation of a trace (root, subagent child, or flat chain)
 is a cache hit when any other conversation of the same trace re-sends it. The
-counts are computed over ONE shared per-trace seen-set consumed in recorded
-global time order, then stamped per node onto the NATIVE
+counts are computed over ONE shared per-trace cache consumed in recorded global
+ARRIVAL order under CAUSAL availability -- a block counts as a hit only once
+the request that produced it has FINISHED (see
+:func:`compute_causal_prefix_hits`) -- then stamped per node onto the NATIVE
 ``LlmNode.theoretical_prefix_cache_hit_blocks`` / ``_total_blocks`` fields
 (``Turn`` naming) where the ``theoretical_prefix_cache`` results accumulator
 reads them back (:func:`extract_prefix_cache_by_node` via the dataset manager).
@@ -25,7 +27,8 @@ miss here even though the server (infinite cache) would hit it.
 
 from __future__ import annotations
 
-from collections.abc import Iterable, MutableMapping
+from collections.abc import Iterable, MutableMapping, Sequence
+from dataclasses import dataclass
 
 import msgspec
 
@@ -33,30 +36,82 @@ from aiperf.dataset.graph.models import GraphRecord, LlmNode
 from aiperf.dataset.graph.segment_ir.trie_content import TrieNode
 
 
+@dataclass(slots=True, frozen=True)
+class CausalRequest:
+    """One request's contribution to the causal infinite-cache accounting."""
+
+    hash_ids: Sequence[int]
+    """The request's input block hashes, in prompt order."""
+    start: float
+    """Recorded arrival time. Consumption order, and the availability deadline."""
+    end: float
+    """Recorded completion time. When this request's blocks enter the cache."""
+
+
+def compute_causal_prefix_hits(requests: Iterable[CausalRequest]) -> list[int]:
+    """Leading-run hit count per request, aligned to the INPUT order.
+
+    Requests are consumed in ARRIVAL order (``start``), and a block only counts
+    as a hit once the request that produced it has FINISHED: a block is
+    available to a consumer iff some producer's ``end`` is at or before the
+    consumer's ``start``. Under concurrency the two orderings genuinely differ
+    (a request can complete long after a later-arriving one), and crediting a
+    hit against a block that did not physically exist yet inflates the ceiling.
+
+    Availability is the MINIMUM ``end`` over every producer of a block, so a
+    slow first producer does not mask a fast later one. The sort is stable on
+    ``start`` alone, so the caller's own ordering survives as the tiebreak.
+
+    Degrades to the pure infinite-cache bound when durations are unknown: with
+    ``end == start`` every block is available the instant its producer arrives.
+    """
+    items = list(requests)
+    hits = [0] * len(items)
+    available_at: dict[int, float] = {}
+    for i in sorted(range(len(items)), key=lambda i: items[i].start):
+        req = items[i]
+        run = 0
+        for hid in req.hash_ids:
+            avail = available_at.get(hid)
+            if avail is None or avail > req.start:
+                break
+            run += 1
+        hits[i] = run
+        for hid in req.hash_ids:
+            prev = available_at.get(hid)
+            if prev is None or req.end < prev:
+                available_at[hid] = req.end
+    return hits
+
+
 def compute_shared_prefix_cache_counts(
     trie_nodes: Iterable[TrieNode],
 ) -> dict[str, tuple[int, int]]:
     """``{node_id: (hit_blocks, total_blocks)}`` over one shared seen-set.
 
-    Nodes are consumed in recorded global time order (``request.t``, with the
-    flattened recorded-order index as the deterministic tiebreak — the same
-    ordering the interval-order rank uses). ``hit_blocks`` is the LEADING run of
-    the node's ``hash_ids`` already in the cache (stop at the first miss);
-    ``total_blocks`` is the full hash-id count. Every block of every request
-    enters the infinite cache regardless of hit position.
+    Nodes are consumed in recorded global ARRIVAL order (``request.t``, with
+    the flattened recorded-order index as the deterministic tiebreak — the same
+    ordering the interval-order rank uses) and credited under causal
+    availability (:func:`compute_causal_prefix_hits`): a block is a hit only
+    once the request that produced it has finished, on the RAW recorded clock.
+    ``hit_blocks`` is the LEADING run of the node's ``hash_ids`` available at
+    the node's own start (stop at the first miss); ``total_blocks`` is the full
+    hash-id count. Every block of every request enters the infinite cache
+    regardless of hit position.
     """
-    out: dict[str, tuple[int, int]] = {}
-    seen: set[int] = set()
-    for node in sorted(trie_nodes, key=lambda n: (n.request.t, n.order)):
-        hashes = node.request.hash_ids
-        hits = 0
-        for hid in hashes:
-            if hid not in seen:
-                break
-            hits += 1
-        out[node.node_id] = (hits, len(hashes))
-        seen.update(hashes)
-    return out
+    ordered = sorted(trie_nodes, key=lambda n: (n.request.t, n.order))
+    hits = compute_causal_prefix_hits(
+        CausalRequest(
+            hash_ids=node.request.hash_ids,
+            start=node.raw_start,
+            end=node.raw_end,
+        )
+        for node in ordered
+    )
+    return {
+        node.node_id: (hit, len(node.request.hash_ids))
+        for node, hit in zip(ordered, hits, strict=True)
+    }
 
 
 def stamp_theoretical_prefix_cache(
@@ -115,6 +170,8 @@ def extract_prefix_cache_by_node(
 
 
 __all__ = [
+    "CausalRequest",
+    "compute_causal_prefix_hits",
     "compute_shared_prefix_cache_counts",
     "extract_prefix_cache_by_node",
     "stamp_theoretical_prefix_cache",

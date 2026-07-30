@@ -1506,6 +1506,7 @@ class WekaTraceLoader(HashIdsPromptSynthesisMixin, BaseFileLoader):
                         session_id=plan.trace_id,
                         k=k,
                         hash_ids=list(req.hash_ids),
+                        api_time=req.api_time or 0.0,
                     )
                 )
             for fp in flat_by_trace.get(plan.trace_id, []):
@@ -1516,6 +1517,7 @@ class WekaTraceLoader(HashIdsPromptSynthesisMixin, BaseFileLoader):
                             session_id=fp.session_id,
                             k=k,
                             hash_ids=list(req.hash_ids),
+                            api_time=req.api_time or 0.0,
                         )
                     )
             sa_outer_by_index = {
@@ -1535,6 +1537,7 @@ class WekaTraceLoader(HashIdsPromptSynthesisMixin, BaseFileLoader):
                             session_id=cp.session_id,
                             k=k,
                             hash_ids=list(creq.hash_ids),
+                            api_time=creq.api_time or 0.0,
                         )
                     )
             out[plan.trace_id] = compute_shared_prefix_cache_metrics(records)
