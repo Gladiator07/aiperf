@@ -445,7 +445,10 @@ def _shuffle_consume(
     finally:
         stop.set()
         for writer in writers.values():
-            writer.close()
+            try:
+                writer.close()
+            except BaseException as exc:  # noqa: BLE001 - re-raised in the parent
+                consumer_error.append(exc)
 
 
 def _shuffle_produce(

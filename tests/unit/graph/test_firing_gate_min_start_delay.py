@@ -70,7 +70,7 @@ def _gate_for(
     return executor._compute_firing_gate_us("b", ctx, _FIRABLE_WALL_US)
 
 
-def test_both_fields_edge_is_validator_clean() -> None:
+def test_validate_both_fields_edge_is_validator_clean() -> None:
     """Nothing rejects this shape, so the runtime must handle it correctly.
 
     If a future rule starts rejecting min_start_delay_us alongside a first-token
@@ -89,7 +89,7 @@ def test_both_fields_edge_is_validator_clean() -> None:
         param(None, None, id="neither_wall_recorded"),
     ],
 )  # fmt: skip
-def test_min_start_delay_survives_first_token_continue(
+def test_compute_firing_gate_min_start_delay_survives_first_token_continue(
     first_token_wall_us: float | None, dispatch_wall_us: float | None
 ) -> None:
     """The min-start gate applies on every anchor path through the loop body.
@@ -106,7 +106,7 @@ def test_min_start_delay_survives_first_token_continue(
     )
 
 
-def test_first_token_anchor_still_wins_when_it_dominates() -> None:
+def test_compute_firing_gate_first_token_anchor_wins_when_it_dominates() -> None:
     """The reorder must not clamp the gate to min_start_delay_us.
 
     A first token late enough to exceed the min-start gate still governs, so

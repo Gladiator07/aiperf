@@ -705,18 +705,16 @@ def _public_dataset_source_from_run(run: BenchmarkRun) -> dict[str, object] | No
 
 
 def _graph_format_from_run(run: BenchmarkRun) -> str | None:
-    """Resolved graph adapter format for ``run``, or None for a non-graph run.
+    """Return the memoized graph adapter format, or None when unresolved.
 
-    Detection failures degrade to None (same as every other
-    ``resolve_graph_workload`` consumer): a key that omits graph-ness is the
-    pre-existing behavior, never worse than it.
+    Cache-key construction is synchronous and must not trigger graph detection,
+    which can inspect the input path and adapter files. Config resolution and
+    DatasetManager graph setup resolve this state before cache consumers run;
+    unresolved runs simply bypass caching.
     """
-    from aiperf.dataset.graph.workload_detect import resolve_graph_workload
-
-    try:
-        ref = resolve_graph_workload(run)
-    except Exception:
+    if run.resolved.graph_workload_resolved is not True:
         return None
+    ref = run.resolved.graph_workload
     return ref.format if ref is not None else None
 
 
@@ -891,6 +889,9 @@ def compute_cache_key_from_run(run: BenchmarkRun) -> str | None:
         or custom_dataset_type is not None
     )
     if not has_source:
+        return None
+
+    if run.resolved.graph_workload_resolved is not True:
         return None
 
     # Only trace / verbatim / weka datasets use the mmap cache. Non-trace

@@ -248,7 +248,9 @@ class TestComputeCacheKey:
         assert k1 is not None and k2 is not None
         assert k1 != k2, "random_seed must distinguish the cache key"
 
-    def test_graph_format_changes_key_on_same_input_file(self, tmp_path: Path) -> None:
+    def test_compute_cache_key_graph_format_bypasses_graph_workload(
+        self, tmp_path: Path
+    ) -> None:
         # A graph run NEVER populates the cache (no backing store), so the only
         # entry it can hit is a prior non-graph run's -- restoring a conversation
         # mmap and returning before the graph store is built. DatasetManager gates

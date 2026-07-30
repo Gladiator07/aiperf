@@ -133,9 +133,8 @@ def _init_worker(args: _PoolWorkerInitArgs) -> None:
             shared_corpus=corpus,
         )
     except Exception:  # init must never crash the worker
-        # Release the attached segment explicitly: dropping the only reference
-        # leaves the mmap/fd open until GC, and a synthesizer that already
-        # adopted the ndarray view would then read a released buffer.
+        # An adopted ndarray may retain the mapping through the synthesizer cache;
+        # release cleanup must not leave that view pointing at closed shared memory.
         if _worker_corpus_shm is not None:
             with contextlib.suppress(Exception):
                 _worker_corpus_shm.close()

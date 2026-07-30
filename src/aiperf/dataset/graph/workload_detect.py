@@ -132,7 +132,7 @@ def _detect_graph_workload_format(path: Path) -> str | None:
         # crashing adapter must not abort detection for all the others.
         try:
             recognized = cls.can_load(path)
-        except Exception as e:
+        except Exception as e:  # noqa: BLE001 - isolate third-party adapters
             _logger.debug(
                 f"graph adapter {entry.name!r} can_load({path}) raised {e!r}; "
                 "treating as does-not-claim"

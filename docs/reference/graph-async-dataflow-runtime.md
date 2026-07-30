@@ -343,7 +343,7 @@ When the window is open, `timing/config.py` prepends an auto-injected
 `CreditPhase.WARMUP` phase via `_build_graph_auto_warmup_config`. The gate is
 `is_graph and not graph_warmup_phases and trajectory_start_max_ratio > 0.0` —
 declaring your own warmup phase suppresses the injection. The injected phase is
-`TimingMode.GRAPH_IR` / `ArrivalPattern.CONCURRENCY_BURST`, carries the same t*
+`TimingMode.GRAPH_IR` / `ArrivalPattern.CONCURRENCY_BURST`, carries the same `t*`
 window, is not `seamless`, and has an infinite grace period (warmup must fully
 drain before profiling starts; a warmup failure aborts the run).
 
@@ -352,7 +352,7 @@ graph into the priming graph: for every chain that straddles `t*` (it has both a
 pre-`t*` and an at/after-`t*` node), the LAST pre-`t*` node survives as a boundary
 node. The result is FLAT — surviving nodes get `inputs=[]` and
 `min_start_delay_us=None`, and each gets a single `StaticEdge` from
-`START_NODE_ID`, so exactly one priming credit per chain is live at t*. With
+`START_NODE_ID`, so exactly one priming credit per chain is live at `t*`. With
 `t_star_us <= 0` the rewrite yields an EMPTY graph and warmup finalizes
 immediately. Warmup carve-outs: `_resolved_num_sessions` returns `None`, and the
 idle-gap-without-duration advisory and dispatch-duplication warning both

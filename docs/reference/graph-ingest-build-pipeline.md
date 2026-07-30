@@ -405,16 +405,18 @@ Each `LlmNode` receives:
 - `prompt=[]` -- the trie route carries NO inline prompt text on the node (the
   content lives in the segment pool / unified store, and `strip_replay_text`
   forces `prompt=[]` for the `graph_meta` sidecar); workers reconstruct the
-  request body from the segment ids below, never from `node.prompt`;
-- `metadata["trie"]["prompt_segment_ids"]`, the persisted per-message id chain used
-  by the worker (the sole trie metadata key; the assistant response segment is
-  reachable as the assistant pool entry chained onto the prompt tip);
+  request body from resolved segment handles, never from `node.prompt`;
+- `metadata["trie"]["prompt_segment_ids"]`, the build-time per-message id chain
+  resolved to integer segment `handles` in the unified store (the assistant
+  response segment is reachable as the assistant pool entry chained onto the
+  prompt tip); these ids do not reach worker materialization;
 - the native dispatch fields: `model` and `max_tokens` from the recorded request,
   `streaming` from the request type;
 - `arrival_offset_us` on the idle-gap-warped timeline.
 
-The worker ultimately uses `prompt_segment_ids`, not predecessor channel values,
-to build the request body.
+The build resolves `prompt_segment_ids` to integer `handles`; the worker uses
+those handles, not the build-time ids or predecessor channel values, to build
+the request body.
 
 The recorded `stream` override REACHES THE WIRE per credit: the dynamo lowering
 sets `dispatch_overrides["stream"]` from the recorded `ttft_ms` (present →
