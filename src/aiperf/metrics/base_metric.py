@@ -79,6 +79,11 @@ class BaseMetric(Generic[MetricValueTypeVarT], ABC):
         # Verify that the class is a valid metric type
         # Make sure to do this after checking for abstractness, so that the imports are available
         cls._verify_base_class()
+        if cls.has_flags(MetricFlags.ERROR_ONLY | MetricFlags.PARSE_ON_ERROR):
+            raise TypeError(
+                f"Metric class {cls.__name__} cannot combine ERROR_ONLY and "
+                "PARSE_ON_ERROR"
+            )
 
         # Import MetricRegistry here to avoid circular imports
         from aiperf.metrics.metric_registry import MetricRegistry
@@ -134,13 +139,14 @@ class BaseMetric(Generic[MetricValueTypeVarT], ABC):
 
     def _require_valid_record(self, record: ParsedResponseRecord) -> None:
         """Check that the record is valid."""
-        if (not record or not record.valid) and not self.has_flags(
-            MetricFlags.ERROR_ONLY
+        if (not record or not record.valid) and not self.has_any_flags(
+            MetricFlags.ERROR_ONLY | MetricFlags.PARSE_ON_ERROR
         ):
             raise NoMetricValue(
                 f"{type(self).__name__}: parsed response record is missing or "
                 "marked invalid (record is None or record.valid is False); "
-                "cannot extract a metric value from it."
+                "cannot extract a metric value without ERROR_ONLY or "
+                "PARSE_ON_ERROR."
             )
 
     def _check_metrics(self, metrics: MetricRecordDict | MetricResultsDict) -> None:

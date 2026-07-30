@@ -283,9 +283,24 @@ class TestAdaptiveScalePhaseValidation:
 class TestResolveGraphTstarRatio:
     """The graph-IR t* resolver: unset means OFF, assignment counts."""
 
-    def _phase(self, **kwargs) -> ConcurrencyPhase:
+    def _phase(
+        self,
+        *,
+        trajectory_start_min_ratio: float | None = None,
+        trajectory_start_max_ratio: float | None = None,
+    ) -> ConcurrencyPhase:
+        # Only forward the ratios the caller actually passed: an unset ratio has
+        # different resolver semantics than one explicitly set to its default.
+        ratios = {
+            name: value
+            for name, value in (
+                ("trajectory_start_min_ratio", trajectory_start_min_ratio),
+                ("trajectory_start_max_ratio", trajectory_start_max_ratio),
+            )
+            if value is not None
+        }
         return ConcurrencyPhase(
-            name="profiling", type=PhaseType.CONCURRENCY, concurrency=1, **kwargs
+            name="profiling", type=PhaseType.CONCURRENCY, concurrency=1, **ratios
         )
 
     def test_unset_resolves_to_zero_despite_model_default(self) -> None:

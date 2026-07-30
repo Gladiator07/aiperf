@@ -511,7 +511,7 @@ Dataset-specific filter in key=value form. Repeat for multiple filters. Only sup
 
 #### `--custom-dataset-type` `<str>`
 
-Format specification for custom dataset provided via `--input-file`. Determines parsing logic and expected file structure. Options: `single_turn` (JSONL with single exchanges), `multi_turn` (JSONL with conversation history), `mooncake_trace`/`bailian_trace`/`baseten_trace` (timestamped trace files), `random_pool` (directory of reusable prompts; when using `random_pool`, `--conversation-num` defaults to 100 if not specified; batch sizes > 1 sample each modality independently from a flat pool and do not preserve per-entry associations - use `single_turn` if paired modalities must stay together). Requires `--input-file`. Mutually exclusive with `--public-dataset`.
+Format specification for custom dataset provided via `--input-file`. Determines parsing logic and expected file structure. Options: `single_turn` (JSONL with single exchanges), `multi_turn` (JSONL with conversation history), `mooncake_trace`/`bailian_trace`/`baseten_trace` (timestamped trace files), `random_pool` (directory of reusable prompts; when using `random_pool`, `--conversation-num` defaults to 100 if not specified; batch sizes > 1 sample each modality independently from a flat pool and do not preserve per-entry associations - use `single_turn` if paired modalities must stay together). Requires `--input-file`. Mutually exclusive with `--public-dataset` and `--graph-format`. Explicitly selects the custom loader and bypasses graph auto-detection.
 <br/>_Choices: [`burst_gpt_trace`, `bailian_trace`, `baseten_trace`, `mooncake_trace`, `raw_payload`, `inputs_json`, `dag_jsonl`, `sagemaker_data_capture`, `multi_turn`, `random_pool`, `single_turn`, `speed_bench_qualitative`, `speed_bench_coding`, `speed_bench_humanities`, `speed_bench_math`, `speed_bench_multilingual`, `speed_bench_qa`, `speed_bench_rag`, `speed_bench_reasoning`, `speed_bench_roleplay`, `speed_bench_stem`, `speed_bench_summarization`, `speed_bench_writing`, `speed_bench_throughput_1k`, `speed_bench_throughput_2k`, `speed_bench_throughput_8k`, `speed_bench_throughput_16k`, `speed_bench_throughput_32k`, `speed_bench_throughput_1k_low_entropy`, `speed_bench_throughput_1k_mixed`, `speed_bench_throughput_1k_high_entropy`, `speed_bench_throughput_2k_low_entropy`, `speed_bench_throughput_2k_mixed`, `speed_bench_throughput_2k_high_entropy`, `speed_bench_throughput_8k_low_entropy`, `speed_bench_throughput_8k_mixed`, `speed_bench_throughput_8k_high_entropy`, `speed_bench_throughput_16k_low_entropy`, `speed_bench_throughput_16k_mixed`, `speed_bench_throughput_16k_high_entropy`, `speed_bench_throughput_32k_low_entropy`, `speed_bench_throughput_32k_mixed`, `speed_bench_throughput_32k_high_entropy`, `weka_trace`]_
 
 #### `--ignore-trace-delays`
@@ -526,12 +526,12 @@ For weka_trace inputs, emit Turn.delay using only the recorded per-request `thin
 
 #### `--max-context-length` `<int>`
 
-Maximum peak prompt+output context length (tokens) per Weka root trace. Weka loaders (--custom-dataset-type weka_trace or a weka --public-dataset) drop whole traces whose *recorded* peak exceeds this ceiling at load time (filter-then-cap before --num-dataset-entries). Not a DatasetManager tokenize filter; rejected for non-Weka formats.
+Maximum peak prompt+output context length (tokens) per Weka root trace. Weka loaders (--custom-dataset-type weka_trace or a weka --public-dataset) drop whole traces whose *recorded* peak exceeds this ceiling at load time (filter-then-cap before --num-dataset-entries). Recorded graph (`dynamo_trace`) replay also forwards this into synthesis as a peak-context filter. Not a DatasetManager tokenize filter; rejected for explicit non-Weka trace/pool formats.
 <br/>_Constraints: ≥ 1_
 
 #### `--graph-format` `<str>`
 
-Select the recorded-graph format for `--input-file`, overriding graph-adapter auto-detection. Registered names: `dynamo_trace`. Requires `--input-file`. Independent of `--custom-dataset-type` (that selects a custom dataset loader; this selects a graph adapter).
+Select the recorded-graph format for `--input-file`, overriding graph-adapter auto-detection. Registered names: `dynamo_trace`. Requires `--input-file`. Mutually exclusive with --custom-dataset-type.
 <br/>_Choices: [`dynamo_trace`]_
 
 #### `--dataset-sampling-strategy` `<str>`
@@ -541,7 +541,7 @@ Strategy for selecting entries from dataset during benchmarking. `sequential`: I
 
 #### `--allow-dataset-wrap`, `--no-allow-dataset-wrap`
 
-Allow graph-plane dataset selection to wrap (reuse the finite trace pool) when `--request-count` exceeds the number of eligible traces. `--allow-dataset-wrap` forces wrapping on; `--no-allow-dataset-wrap` forces it off. Unset (the default, None) defers to a derived default computed at resolution time and surfaced on `run.resolved.allow_dataset_wrap`. Applies to graph-adapter workloads; ignored by synthetic/public datasets.
+Allow trace-replay dataset selection to wrap (reuse the finite trace pool) when the requested load exceeds the number of eligible traces. `--allow-dataset-wrap` forces wrapping on; `--no-allow-dataset-wrap` forces it off. Unset (the default, None) defers to a derived default computed at resolution time and surfaced on `run.resolved.allow_dataset_wrap`. Consumed by both the graph-IR replay strategy and the agentic-replay trajectory source; ignored by synthetic/public datasets.
 
 #### `--random-seed` `<int>`
 
@@ -2051,7 +2051,7 @@ Dataset-specific filter in key=value form. Repeat for multiple filters. Only sup
 
 #### `--custom-dataset-type` `<str>`
 
-Format specification for custom dataset provided via `--input-file`. Determines parsing logic and expected file structure. Options: `single_turn` (JSONL with single exchanges), `multi_turn` (JSONL with conversation history), `mooncake_trace`/`bailian_trace`/`baseten_trace` (timestamped trace files), `random_pool` (directory of reusable prompts; when using `random_pool`, `--conversation-num` defaults to 100 if not specified; batch sizes > 1 sample each modality independently from a flat pool and do not preserve per-entry associations - use `single_turn` if paired modalities must stay together). Requires `--input-file`. Mutually exclusive with `--public-dataset`.
+Format specification for custom dataset provided via `--input-file`. Determines parsing logic and expected file structure. Options: `single_turn` (JSONL with single exchanges), `multi_turn` (JSONL with conversation history), `mooncake_trace`/`bailian_trace`/`baseten_trace` (timestamped trace files), `random_pool` (directory of reusable prompts; when using `random_pool`, `--conversation-num` defaults to 100 if not specified; batch sizes > 1 sample each modality independently from a flat pool and do not preserve per-entry associations - use `single_turn` if paired modalities must stay together). Requires `--input-file`. Mutually exclusive with `--public-dataset` and `--graph-format`. Explicitly selects the custom loader and bypasses graph auto-detection.
 <br/>_Choices: [`burst_gpt_trace`, `bailian_trace`, `baseten_trace`, `mooncake_trace`, `raw_payload`, `inputs_json`, `dag_jsonl`, `sagemaker_data_capture`, `multi_turn`, `random_pool`, `single_turn`, `speed_bench_qualitative`, `speed_bench_coding`, `speed_bench_humanities`, `speed_bench_math`, `speed_bench_multilingual`, `speed_bench_qa`, `speed_bench_rag`, `speed_bench_reasoning`, `speed_bench_roleplay`, `speed_bench_stem`, `speed_bench_summarization`, `speed_bench_writing`, `speed_bench_throughput_1k`, `speed_bench_throughput_2k`, `speed_bench_throughput_8k`, `speed_bench_throughput_16k`, `speed_bench_throughput_32k`, `speed_bench_throughput_1k_low_entropy`, `speed_bench_throughput_1k_mixed`, `speed_bench_throughput_1k_high_entropy`, `speed_bench_throughput_2k_low_entropy`, `speed_bench_throughput_2k_mixed`, `speed_bench_throughput_2k_high_entropy`, `speed_bench_throughput_8k_low_entropy`, `speed_bench_throughput_8k_mixed`, `speed_bench_throughput_8k_high_entropy`, `speed_bench_throughput_16k_low_entropy`, `speed_bench_throughput_16k_mixed`, `speed_bench_throughput_16k_high_entropy`, `speed_bench_throughput_32k_low_entropy`, `speed_bench_throughput_32k_mixed`, `speed_bench_throughput_32k_high_entropy`, `weka_trace`]_
 
 #### `--ignore-trace-delays`
@@ -2066,12 +2066,12 @@ For weka_trace inputs, emit Turn.delay using only the recorded per-request `thin
 
 #### `--max-context-length` `<int>`
 
-Maximum peak prompt+output context length (tokens) per Weka root trace. Weka loaders (--custom-dataset-type weka_trace or a weka --public-dataset) drop whole traces whose *recorded* peak exceeds this ceiling at load time (filter-then-cap before --num-dataset-entries). Not a DatasetManager tokenize filter; rejected for non-Weka formats.
+Maximum peak prompt+output context length (tokens) per Weka root trace. Weka loaders (--custom-dataset-type weka_trace or a weka --public-dataset) drop whole traces whose *recorded* peak exceeds this ceiling at load time (filter-then-cap before --num-dataset-entries). Recorded graph (`dynamo_trace`) replay also forwards this into synthesis as a peak-context filter. Not a DatasetManager tokenize filter; rejected for explicit non-Weka trace/pool formats.
 <br/>_Constraints: ≥ 1_
 
 #### `--graph-format` `<str>`
 
-Select the recorded-graph format for `--input-file`, overriding graph-adapter auto-detection. Registered names: `dynamo_trace`. Requires `--input-file`. Independent of `--custom-dataset-type` (that selects a custom dataset loader; this selects a graph adapter).
+Select the recorded-graph format for `--input-file`, overriding graph-adapter auto-detection. Registered names: `dynamo_trace`. Requires `--input-file`. Mutually exclusive with --custom-dataset-type.
 <br/>_Choices: [`dynamo_trace`]_
 
 #### `--dataset-sampling-strategy` `<str>`
@@ -2081,7 +2081,7 @@ Strategy for selecting entries from dataset during benchmarking. `sequential`: I
 
 #### `--allow-dataset-wrap`, `--no-allow-dataset-wrap`
 
-Allow graph-plane dataset selection to wrap (reuse the finite trace pool) when `--request-count` exceeds the number of eligible traces. `--allow-dataset-wrap` forces wrapping on; `--no-allow-dataset-wrap` forces it off. Unset (the default, None) defers to a derived default computed at resolution time and surfaced on `run.resolved.allow_dataset_wrap`. Applies to graph-adapter workloads; ignored by synthetic/public datasets.
+Allow trace-replay dataset selection to wrap (reuse the finite trace pool) when the requested load exceeds the number of eligible traces. `--allow-dataset-wrap` forces wrapping on; `--no-allow-dataset-wrap` forces it off. Unset (the default, None) defers to a derived default computed at resolution time and surfaced on `run.resolved.allow_dataset_wrap`. Consumed by both the graph-IR replay strategy and the agentic-replay trajectory source; ignored by synthetic/public datasets.
 
 #### `--random-seed` `<int>`
 

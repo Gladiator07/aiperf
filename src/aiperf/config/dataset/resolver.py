@@ -156,19 +156,18 @@ class DatasetResolver:
             raise FileNotFoundError(f"Dataset '{name}' file not found: {resolved}")
         acc.paths[name] = resolved
 
-        # A local graph workload (dynamo trace file, segmented dir) is
-        # owned by the graph-store build/schedule planes (parse_graph_workload),
-        # not the custom-dataset-loader path. Skip type detection + record
-        # counting, which text-mode read the file and crash on a .gz binary.
-        # Forced via `--graph-format`, OR auto-detected as a trace adapter.
-        # For the default dataset the check IS the accessor, so graph-ness is
-        # derived (and the file sniffed) exactly once and memoized onto
-        # ``run.resolved``.
+        # An explicit custom format owns the file and bypasses graph detection.
+        # Otherwise a local graph workload is owned by the graph-store build /
+        # schedule planes, not the custom-dataset-loader path. Skip type
+        # detection + record counting, which text-mode read a .gz binary.
+        # An explicit graph_format forces the adapter; the accessor memoizes
+        # detection for the default dataset.
         if is_default_dataset:
             if resolve_graph_workload(run) is not None:
                 return
-        elif getattr(ds, "graph_format", None) is not None or is_graph_workload_path(
-            resolved
+        elif getattr(ds, "graph_format", None) is not None or (
+            "format" not in getattr(ds, "model_fields_set", set())
+            and is_graph_workload_path(resolved)
         ):
             return
 

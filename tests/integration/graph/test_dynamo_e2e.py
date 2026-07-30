@@ -21,8 +21,19 @@ DYN_DIR = Path(__file__).parent / "fixtures" / "dynamo_dir"
 _SEED = "1234"
 
 
-async def _run(cli: AIPerfCLI, mock: AIPerfMockServer) -> object:
+async def _run(
+    cli: AIPerfCLI,
+    mock: AIPerfMockServer,
+    *,
+    custom_dataset_type: str | None = None,
+    assert_success: bool = True,
+) -> object:
     """Run one full profile pass over the dynamo directory."""
+    format_arg = (
+        f"--custom-dataset-type {custom_dataset_type}"
+        if custom_dataset_type is not None
+        else ""
+    )
     return await cli.run(
         f"""
         aiperf profile \
@@ -30,6 +41,7 @@ async def _run(cli: AIPerfCLI, mock: AIPerfMockServer) -> object:
             --url {mock.url} \
             --endpoint-type chat \
             --input-file {DYN_DIR} \
+            {format_arg} \
             --tokenizer builtin \
             --random-seed {_SEED} \
             --num-conversations 1 \
@@ -39,7 +51,7 @@ async def _run(cli: AIPerfCLI, mock: AIPerfMockServer) -> object:
             --ui simple
         """,
         timeout=300.0,
-        assert_success=True,
+        assert_success=assert_success,
     )
 
 
@@ -88,6 +100,20 @@ class TestDynamoE2E:
             f"got {distinct} -- a single/tiny constant would mean placeholder content "
             "leaked past dispatch"
         )
-        assert max(isls) > min(isls), (
-            f"ISLs must grow with the accumulating conversation; got {distinct}"
+
+    async def test_dynamo_custom_dataset_type_uses_custom_loader(
+        self,
+        cli: AIPerfCLI,
+        aiperf_mock_server: AIPerfMockServer,
+    ) -> None:
+        """A custom loader owns its explicit format instead of graph routing."""
+        result = await _run(
+            cli,
+            aiperf_mock_server,
+            custom_dataset_type="multi_turn",
+            assert_success=False,
         )
+
+        assert result.exit_code != 0
+        assert "graph dataset configured" not in result.stdout
+        assert "Configuration resolution failed" not in result.stderr

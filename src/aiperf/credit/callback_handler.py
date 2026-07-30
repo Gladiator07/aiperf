@@ -422,9 +422,17 @@ class CreditCallbackHandler:
         # the executor coroutine awaiting this node's dispatch. Firing here
         # guarantees every graph credit's Future is resolved or rejected.
         if credit.trace_id is not None and self._graph_return_observer is not None:
-            self._graph_return_observer(
-                credit, credit_return.error, credit_return.cancelled
-            )
+            # Contain the observer: an exception here would skip counting, slot
+            # release, and the drain event, hanging the phase on its drain wait.
+            try:
+                self._graph_return_observer(
+                    credit, credit_return.error, credit_return.cancelled
+                )
+            except Exception as exc:
+                _logger.warning(
+                    lambda exc=exc: f"Graph return observer failed for "
+                    f"credit_id={credit.id} trace_id={credit.trace_id}: {exc!r}"
+                )
 
         phase = credit.phase
         key = self._phase_key(phase, credit.phase_index)
@@ -761,10 +769,12 @@ class CreditCallbackHandler:
             # First-token-aware strategies (e.g. graph replay) observe TTFT here.
             if handler.handle_first_token is not None:
                 await handler.handle_first_token(first_token)
-            # Only count the release when prefill limiting is active; a
-            # first-token-anchoring event arrives even without limiting.
-            if handler.concurrency_manager.prefill_limiting_enabled:
-                handler.progress.increment_prefill_released()
+            # Unconditional: this site and the returned-without-TTFT site are
+            # mutually exclusive (at most one FirstToken per credit), and
+            # in_flight_prefills is requests_sent - prefills_released. Gating on
+            # prefill_limiting_enabled left the counter pinned at requests_sent
+            # forever on any streaming run without --prefill-concurrency.
+            handler.progress.increment_prefill_released()
             handler.concurrency_manager.release_prefill_slot(key)
 
         # Graph first-token observer fires AFTER the prefill block, independent

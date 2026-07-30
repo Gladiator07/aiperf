@@ -140,3 +140,39 @@ def test_none_trace_id_return_is_silent_noop(
     with caplog.at_level(logging.WARNING):
         strategy._on_graph_return(_Credit(trace_id=None), error=None, cancelled=False)
     assert [r for r in caplog.records if r.levelno >= logging.WARNING] == []
+
+
+# --- lane refusal terminates the recycle loop ---------------------------------
+
+
+@pytest.mark.asyncio
+async def test_refused_instance_stops_the_lane_instead_of_recycling(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A refused issue closes the lane; recycling again would only re-refuse.
+
+    Without the ``return`` the ``while True`` spins: every pass increments
+    ``_instances_started`` and is refused again by the same closed stop gate.
+    Nothing else in the suite drives the lane loop.
+    """
+    strategy = _minimal_strategy(_Cfg(expected_num_sessions=5))
+    calls: list[int] = []
+
+    async def _run_instance(trace, lane, recycle_pass):  # noqa: ANN001, ANN202
+        calls.append(recycle_pass)
+        return True  # refused
+
+    monkeypatch.setattr(strategy, "_run_instance", _run_instance)
+    monkeypatch.setattr(
+        strategy, "_resolve_pass0_lanes", lambda traces, lanes: (["t"], 1)
+    )
+    monkeypatch.setattr(
+        strategy, "_resolve_lane_count", lambda n, recycle_is_bounded: 1
+    )
+    # A recycle gate that always admits, so only the refusal can stop the lane.
+    monkeypatch.setattr(strategy, "_can_recycle", lambda: True)
+
+    await strategy._run_lanes(["t"])
+
+    assert calls == [0]
+    assert strategy._instances_started == 1

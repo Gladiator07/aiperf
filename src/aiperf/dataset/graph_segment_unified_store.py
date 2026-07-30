@@ -1,3 +1,5 @@
+# SPDX-FileCopyrightText: Copyright (c) 2025-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
 from __future__ import annotations
 
 import array as _array
@@ -404,7 +406,17 @@ class GraphSegmentUnifiedClient:
                 f"{self._content_idx_path}; re-parse required"
             )
         flat = _array.array(_IDX_TYPECODE)
-        flat.frombytes(raw)
+        try:
+            flat.frombytes(raw)
+        except ValueError as e:
+            raise MemoryMapSerializationError(
+                f"truncated content.idx at {self._content_idx_path}: {e}"
+            ) from e
+        if len(flat) % 2:
+            raise MemoryMapSerializationError(
+                f"content.idx at {self._content_idx_path} holds an odd number of "
+                f"(offset, size) words ({len(flat)}); store is partial"
+            )
         self._spans = [[flat[i], flat[i + 1]] for i in range(0, len(flat), 2)]
 
     def _load_idx(self, path: Path) -> dict:

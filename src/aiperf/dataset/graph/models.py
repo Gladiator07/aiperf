@@ -18,7 +18,10 @@ from typing import Annotated, Any, Literal
 
 import msgspec
 
+from aiperf.common.aiperf_logger import AIPerfLogger
 from aiperf.dataset.graph.segment_ir.pool import SegmentPool
+
+_logger = AIPerfLogger(__name__)
 
 # Reserved graph sentinels: ``START`` is the virtual entry (a valid edge source
 # only), ``END`` the virtual exit (a valid edge target only); neither is ever a
@@ -329,12 +332,21 @@ def resolve_trace_graph(parsed: ParsedGraph, trace: TraceRecord) -> GraphRecord:
     ``trace.graph_ref`` names a key in ``parsed.graphs`` so each trace resolves
     to its own distinct topology. Falls back to ``parsed.graph`` when the ref
     is set but missing from ``parsed.graphs`` (defensive: tolerate a single bad
-    ref at runtime rather than crash the whole workload).
+    ref at runtime rather than crash the whole workload), warning so the
+    substitution is not silent -- the wrong topology mis-attributes every
+    per-trace metric derived from it.
     """
     ref = trace.graph_ref
     if ref is None:
         return parsed.graph
-    return parsed.graphs.get(ref, parsed.graph)
+    graph = parsed.graphs.get(ref)
+    if graph is None:
+        _logger.warning(
+            lambda: f"trace graph_ref {ref!r} is not in parsed.graphs "
+            f"({len(parsed.graphs)} entries); falling back to the default graph"
+        )
+        return parsed.graph
+    return graph
 
 
 # ---------------------------------------------------------------------------

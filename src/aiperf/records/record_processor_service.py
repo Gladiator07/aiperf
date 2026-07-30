@@ -13,7 +13,7 @@ from aiperf.common.enums import (
 )
 from aiperf.common.environment import Environment
 from aiperf.common.exceptions import PostProcessorDisabled
-from aiperf.common.hooks import on_command, on_message, on_pull_message
+from aiperf.common.hooks import on_command, on_init, on_message, on_pull_message
 from aiperf.common.messages import (
     DatasetConfiguredNotification,
     InferenceResultsMessage,
@@ -101,11 +101,10 @@ class RecordProcessor(PullClientMixin, BaseComponentService):
         # already terminates the overflowed trajectory early via CreditReturn, so
         # the overflow event is expected and must stay out of user-facing metrics
         # while still counting toward ``total_records``.
-        from aiperf.dataset.graph.workload_detect import resolve_graph_workload
-
-        self._drop_graph_overflow_records: bool = (
-            resolve_graph_workload(self.run) is not None
-        )
+        # Resolved in ``_resolve_graph_workload_flag`` at init, not here:
+        # detection reads (and may sniff) the dataset file, which is blocking
+        # I/O and must not run on the constructor's event-loop thread.
+        self._drop_graph_overflow_records: bool = False
 
         # DatasetConfiguredNotification (SUB) and inference results (PULL) arrive on
         # independent channels with no ordering guarantee. Gate record processing on
@@ -164,6 +163,20 @@ class RecordProcessor(PullClientMixin, BaseComponentService):
             except Exception as e:
                 self.exception(f"Error creating record observer: {e!r}")
                 raise
+
+    @on_init
+    async def _resolve_graph_workload_flag(self) -> None:
+        """Detect a graph-IR run off-thread; the sniff touches the dataset file."""
+        from aiperf.dataset.graph.workload_detect import resolve_graph_workload
+
+        try:
+            self._drop_graph_overflow_records = await asyncio.to_thread(
+                lambda: resolve_graph_workload(self.run) is not None
+            )
+        except Exception:
+            # Graph workload resolution is validated elsewhere; record
+            # processing degrades to default error-emission behavior here.
+            self._drop_graph_overflow_records = False
 
     @on_message(MessageType.DATASET_CONFIGURED_NOTIFICATION)
     async def _on_dataset_configured(

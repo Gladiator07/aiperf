@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import gzip
 import tempfile
+import time
 from collections.abc import Iterator
 from pathlib import Path
 from typing import Any
@@ -280,6 +281,22 @@ def test_scan_rejects_mixed_block_size(tmp_path: Path) -> None:
         trace_parallel._scan_grouping(p, threads=2)
 
 
+def test_scan_rejects_zero_block_size(tmp_path: Path) -> None:
+    """A recorded ``trace_block_size`` of 0 is corrupt and must hard-fail.
+
+    The serial reader rejects it via Pydantic ``ge=1``; the scan must not fall
+    through to ``next(iter(block_sizes), DEFAULT_VIRTUAL_BLOCK_SIZE)`` and
+    silently substitute a default, or the same malformed corpus would
+    mis-benchmark above the parallel threshold and abort below it.
+    """
+    p = write_jsonl(
+        tmp_path / "trace.jsonl",
+        [_re(ts=1000, sid="P", hashes=[1, 2], ilen=32, bs=0)],
+    )
+    with pytest.raises(DynamoTraceAdapterError, match="trace_block_size 0 is corrupt"):
+        trace_parallel._scan_grouping(p, threads=1)
+
+
 def test_scan_cross_file_parent_link(tmp_path: Path) -> None:
     """A subagent in one segment file linking to a parent in another roots into one tree."""
     d = tmp_path / "capture"
@@ -462,6 +479,136 @@ def test_temp_dir_cleaned_up_on_exception(
 
     assert created, "fused path must have created a temp dir"
     assert not any(Path(d).exists() for d in created), "temp dir left behind on error"
+
+
+@pytest.mark.timeout(60)
+def test_shuffle_consumer_death_after_queue_fills_reraises(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A writer that dies AFTER the bounded queue saturates must not deadlock.
+
+    Producers block in ``put()`` once the queue fills, and the parent's sentinel
+    ``put()`` in the ``finally`` has no drainer left. Both must unwind via the
+    ``stop`` event so the real cause surfaces instead of hanging forever.
+    """
+    real_gzip_open = gzip.open
+
+    class _SlowThenBoom:
+        """Stall long enough for producers to fill the queue, then fail."""
+
+        def __init__(self) -> None:
+            self._writes = 0
+
+        def write(self, data: bytes) -> int:
+            self._writes += 1
+            if self._writes == 1:
+                time.sleep(0.5)
+                raise OSError("ENOSPC-after-queue-full")
+            return len(data)
+
+        def close(self) -> None:
+            pass
+
+    def _boom_open(path: Any, *args: Any, **kwargs: Any) -> Any:
+        mode = args[0] if args else kwargs.get("mode", "rb")
+        if "w" in str(mode):
+            return _SlowThenBoom()
+        return real_gzip_open(path, *args, **kwargs)
+
+    src = tmp_path / "src"
+    src.mkdir()
+    lines_per_segment = trace_parallel._SHUFFLE_QUEUE_MAXSIZE
+    for segment in range(2):
+        with real_gzip_open(src / f"trace.{segment:06d}.jsonl.gz", "wb") as f:
+            for i in range(lines_per_segment):
+                f.write(orjson.dumps({"session_id": f"s{i % 8}", "i": i}) + b"\n")
+
+    out = tmp_path / "out"
+    out.mkdir()
+    monkeypatch.setattr(gzip, "open", _boom_open)
+
+    with pytest.raises(OSError, match="ENOSPC-after-queue-full"):
+        trace_parallel._shuffle_to_batch_files(
+            src, {f"s{i}": i % 4 for i in range(8)}, out, threads=4
+        )
+
+
+def _write_shuffle_segments(src: Path, *, segments: int, lines: int) -> None:
+    src.mkdir(exist_ok=True)
+    for segment in range(segments):
+        with gzip.open(src / f"trace.{segment:06d}.jsonl.gz", "wb") as f:
+            for i in range(lines):
+                f.write(orjson.dumps({"session_id": f"s{i % 8}", "i": i}) + b"\n")
+
+
+@pytest.mark.timeout(60)
+def test_shuffle_producer_error_does_not_mask_consumer_error(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The consumer's cause wins over the producer error it triggered.
+
+    Producers unwind on ``stop``, so a producer exception is DOWNSTREAM of the
+    write failure that set it. Raising the producer error would report a symptom
+    (and hide the ENOSPC that actually killed the run), so the consumer error is
+    raised with the producer error chained onto it.
+    """
+    real_gzip_open = gzip.open
+
+    class _BoomWriter:
+        def write(self, data: bytes) -> int:
+            raise OSError("ENOSPC-consumer-cause")
+
+        def close(self) -> None:
+            pass
+
+    def _boom_open(path: Any, *args: Any, **kwargs: Any) -> Any:
+        mode = args[0] if args else kwargs.get("mode", "rb")
+        if "w" in str(mode):
+            return _BoomWriter()
+        return real_gzip_open(path, *args, **kwargs)
+
+    src = tmp_path / "src"
+    _write_shuffle_segments(src, segments=2, lines=64)
+    out = tmp_path / "out"
+    out.mkdir()
+
+    real_produce = trace_parallel._shuffle_produce
+
+    def _produce_then_boom(segment: Any, *args: Any, **kwargs: Any) -> Any:
+        real_produce(segment, *args, **kwargs)
+        raise RuntimeError("producer-symptom")
+
+    monkeypatch.setattr(gzip, "open", _boom_open)
+    monkeypatch.setattr(trace_parallel, "_shuffle_produce", _produce_then_boom)
+
+    with pytest.raises(OSError, match="ENOSPC-consumer-cause") as exc_info:
+        trace_parallel._shuffle_to_batch_files(
+            src, {f"s{i}": i % 4 for i in range(8)}, out, threads=4
+        )
+    assert isinstance(exc_info.value.__cause__, RuntimeError), (
+        "the producer error must be chained, not discarded"
+    )
+
+
+@pytest.mark.timeout(60)
+def test_shuffle_producer_error_propagates_when_consumer_is_healthy(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Holding the producer error must not swallow it when nothing else failed."""
+    src = tmp_path / "src"
+    _write_shuffle_segments(src, segments=2, lines=64)
+    out = tmp_path / "out"
+    out.mkdir()
+
+    def _boom_produce(*args: Any, **kwargs: Any) -> Any:
+        raise RuntimeError("producer-only-failure")
+
+    monkeypatch.setattr(trace_parallel, "_shuffle_produce", _boom_produce)
+
+    with pytest.raises(RuntimeError, match="producer-only-failure"):
+        trace_parallel._shuffle_to_batch_files(
+            src, {f"s{i}": i % 4 for i in range(8)}, out, threads=4
+        )
 
 
 # --- 6. determinism --------------------------------------------------------

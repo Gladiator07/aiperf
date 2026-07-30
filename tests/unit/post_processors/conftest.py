@@ -569,27 +569,41 @@ def setup_mock_registry_sequences(
     mock_registry: Mock,
     valid_metric_types: list[type[BaseMetric]],
     error_metric_types: list[type[BaseMetric]],
+    error_compatible_metric_types: list[type[BaseMetric]] | None = None,
 ) -> tuple[list[str], list[str]]:
-    """Setup mock registry for processors that need both valid and error metrics.
+    """Set up registry results for valid, error-only, and error-compatible metrics.
 
     Args:
-        mock_registry: The mock registry to configure
-        valid_metric_types: list of valid metric class types
-        error_metric_types: list of error metric class types
+        mock_registry: The mock registry to configure.
+        valid_metric_types: Metrics selected for valid records.
+        error_metric_types: Metrics selected only for invalid records.
+        error_compatible_metric_types: Metrics intentionally selected for both
+            valid and invalid records.
 
     Returns:
-        tuple of (valid_tags, error_tags)
+        Tuple of valid and merged error tags.
     """
     valid_tags = [metric_type.tag for metric_type in valid_metric_types]
-    error_tags = [metric_type.tag for metric_type in error_metric_types]
+    error_only_tags = [metric_type.tag for metric_type in error_metric_types]
+    compatible_tags = [
+        metric_type.tag for metric_type in error_compatible_metric_types or []
+    ]
+    error_tags = list(dict.fromkeys([*error_only_tags, *compatible_tags]))
 
-    # Create lookup map for all metric instances
     all_metric_instances = {
         metric_type.tag: metric_type()
-        for metric_type in valid_metric_types + error_metric_types
+        for metric_type in (
+            valid_metric_types
+            + error_metric_types
+            + (error_compatible_metric_types or [])
+        )
     }
 
-    mock_registry.tags_applicable_to.side_effect = [valid_tags, error_tags]
+    mock_registry.tags_applicable_to.side_effect = [
+        valid_tags,
+        error_only_tags,
+        compatible_tags,
+    ]
     mock_registry.create_dependency_order_for.side_effect = [valid_tags, error_tags]
     mock_registry.get_instance.side_effect = lambda tag: all_metric_instances[tag]
 

@@ -26,6 +26,7 @@ _GRAPH_FIXTURE = GRAPH_TRACE_FIXTURE.resolve()
 
 
 def _graph_run(
+    artifact_dir: Path,
     *,
     scenario: str | None = None,
     cache_bust: str | None = None,
@@ -56,7 +57,7 @@ def _graph_run(
         ],
         scenario=scenario,
     )
-    return BenchmarkRun(benchmark_id="test-run", cfg=cfg, artifact_dir=Path("/tmp/x"))
+    return BenchmarkRun(benchmark_id="test-run", cfg=cfg, artifact_dir=artifact_dir)
 
 
 def apply_chain(run: BenchmarkRun) -> SimpleNamespace:
@@ -92,13 +93,16 @@ def apply_chain(run: BenchmarkRun) -> SimpleNamespace:
     ],
 )  # fmt: skip
 def test_allow_dataset_wrap_derivation(
+    tmp_path: Path,
     cache_bust: str | None,
     allow_wrap: bool | None,
     expected_wrap: bool,
     expected_target: CacheBustTarget,
 ) -> None:
     """Wrap defaults True under cache-bust (recycling is the point of cache-bust), but an explicit False always wins."""
-    resolved = apply_chain(_graph_run(cache_bust=cache_bust, allow_wrap=allow_wrap))
+    resolved = apply_chain(
+        _graph_run(tmp_path, cache_bust=cache_bust, allow_wrap=allow_wrap)
+    )
     assert resolved.cache_bust == expected_target
     assert resolved.allow_dataset_wrap is expected_wrap
 
@@ -110,9 +114,9 @@ def test_graph_dispatch_resolver_runs_after_scenario_resolver() -> None:
     assert types.index(ScenarioResolver) < types.index(GraphDispatchResolver)
 
 
-def test_publishes_dataset_sampling_strategy_for_graph_workload() -> None:
+def test_publishes_dataset_sampling_strategy_for_graph_workload(tmp_path: Path) -> None:
     """A graph workload resolves to sequential dataset sampling."""
     from aiperf.plugin.enums import DatasetSamplingStrategy
 
-    resolved = apply_chain(_graph_run(scenario=None))
+    resolved = apply_chain(_graph_run(tmp_path, scenario=None))
     assert resolved.dataset_sampling_strategy == DatasetSamplingStrategy.SEQUENTIAL

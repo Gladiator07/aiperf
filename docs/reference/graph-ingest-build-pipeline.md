@@ -82,12 +82,12 @@ Entry points live in `src/aiperf/dataset/graph/workload_detect.py`.
   must be requested explicitly via `--graph-format`.
 - `is_graph_workload_path(path)` is the path-level companion (same registry
   detection, same exclusion set) for callers that have no run.
-- The schedule plane composes its own veto on top of the accessor:
-  `timing/config.py` routes the warmup and profiling phases to
-  `TimingMode.GRAPH_IR` iff `resolve_graph_workload(run)` is non-`None` AND
-  `_explicit_non_graph_format(run)` is `False` — a user who pinned a
-  graph-incompatible `--custom-dataset-type` is never silently rerouted to the
-  graph pipeline for timing purposes.
+- Every runtime plane uses `resolve_graph_workload(run)` as the graph-mode
+  decision. An explicit `--custom-dataset-type` (or dataset `format`) selects
+  the custom loader and bypasses graph auto-detection; that loader then accepts
+  or rejects the input according to its own contract. `--graph-format` bypasses
+  graph auto-detection and forces its named adapter. The two explicit selectors
+  are mutually exclusive regardless of input detection.
 
 ### Parse dispatch: registry-driven, one context
 
@@ -402,7 +402,10 @@ therefore lowers identically from either format.
 
 Each `LlmNode` receives:
 
-- `prompt`, materialized from the message-unit segment path for in-memory graph use;
+- `prompt=[]` -- the trie route carries NO inline prompt text on the node (the
+  content lives in the segment pool / unified store, and `strip_replay_text`
+  forces `prompt=[]` for the `graph_meta` sidecar); workers reconstruct the
+  request body from the segment ids below, never from `node.prompt`;
 - `metadata["trie"]["prompt_segment_ids"]`, the persisted per-message id chain used
   by the worker (the sole trie metadata key; the assistant response segment is
   reachable as the assistant pool entry chained onto the prompt tip);

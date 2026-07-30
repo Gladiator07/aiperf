@@ -96,7 +96,7 @@ sidecar never duplicates it.
 **Wire format** (`encode_graph_meta_sidecar` / `decode_graph_meta_sidecar` in
 `codecs.py`):
 
-```
+```text
 [header, pg_bytes]
 ```
 

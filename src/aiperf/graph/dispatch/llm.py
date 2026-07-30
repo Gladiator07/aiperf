@@ -67,6 +67,7 @@ def _make_first_token_stamp(
 async def _execute_llm(
     self: TraceExecutor,
     node: LlmNode,
+    node_id: str,
     inputs: dict[str, Any],
     ctx: _TraceContext,
 ) -> NodeExecutionResult:
@@ -74,7 +75,11 @@ async def _execute_llm(
     spec = self._parsed.graph.state.get(node.output)
     channel_type = spec.type if spec is not None else ChannelType.TEXT
 
-    producer_id = next(nid for nid, n in self._parsed.graph.nodes.items() if n is node)
+    # The scheduler already knows which id it is firing. Recovering it by
+    # identity-scanning the node dict is O(N) per dispatch and, worse, silently
+    # reports the FIRST id when the same frozen struct is reused under several
+    # ids (msgspec structs are interned freely by adapters).
+    producer_id = node_id
 
     request = DispatchRequest(
         node_id=producer_id,
@@ -94,7 +99,7 @@ async def _execute_llm(
 
     # The credit path resolves a content-free placeholder string (content stays
     # worker-side). A messages-typed output channel needs a type-correct empty
-    # instead: the global `snapshot_at_seq` reduces EVERY channel and
+    # instead: the channel's reducer runs over whatever is written, and
     # `add_messages` rejects non-list values.
     value: Any = [] if channel_type is ChannelType.MESSAGES else response
     writes: list[Write] = [Write(channel=node.output, value=value)]

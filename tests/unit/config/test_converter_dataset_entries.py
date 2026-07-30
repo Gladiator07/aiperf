@@ -26,14 +26,19 @@ def _file_cli(tmp_path: Path, **kwargs: object) -> CLIConfig:
     return CLIConfig(model_names=["test-model"], input_file=str(input_file), **kwargs)
 
 
-def test_request_count_does_not_backfill_file_dataset_entries(
+def test_request_count_backfills_ordinary_file_dataset_entries(
     tmp_path: Path,
 ) -> None:
-    """On a file dataset ``--request-count`` is a recycle count rather than a corpus cap, so entries stay None."""
+    """An ordinary (non-graph) file dataset sizes its entry pool from ``--request-count``.
+
+    The skip is graph-only: a graph corpus size is fixed by the recorded trace,
+    so capping ``entries`` there would truncate it. Gating on "any file dataset"
+    instead silently replaced the user's count with the loader's hardcoded 100.
+    """
     cli = _file_cli(tmp_path, **_loadgen(request_count=500))
     assert cli.input_file is not None
     assert "request_count" in cli.model_fields_set
-    assert _resolve_entries(cli) is None
+    assert _resolve_entries(cli) == 500
 
 
 @pytest.mark.parametrize(
@@ -73,14 +78,18 @@ def test_non_file_datasets_still_backfill_from_request_count(
     assert _resolve_entries(cli) == 500
 
 
-@pytest.mark.parametrize(
-    "request_count",
-    [param(None, id="no-request-count"), param(500, id="request-count-500")],
-)  # fmt: skip
-def test_file_dataset_no_entry_source_returns_none(
-    tmp_path: Path, request_count: int | None
+def test_file_dataset_no_entry_source_returns_none(tmp_path: Path) -> None:
+    """A file dataset with no entry source at all resolves to None (the loader's default applies)."""
+    cli = _file_cli(tmp_path)
+    assert _resolve_entries(cli) is None
+
+
+def test_request_count_does_not_backfill_graph_dataset_entries(
+    tmp_path: Path,
 ) -> None:
-    """A file dataset with no explicit entry source resolves to None regardless of ``--request-count``."""
-    extra = _loadgen(request_count=request_count) if request_count is not None else {}
-    cli = _file_cli(tmp_path, **extra)
+    """A graph workload skips the ``--request-count`` back-fill: its corpus size is fixed by the trace."""
+    cli = _file_cli(
+        tmp_path, graph_format="dynamo_trace", **_loadgen(request_count=500)
+    )
+    assert "request_count" in cli.model_fields_set
     assert _resolve_entries(cli) is None

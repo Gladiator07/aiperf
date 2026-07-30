@@ -9,14 +9,14 @@ Symptom-to-action runbook for the AIPerf graph v1 runtime used by dynamo trace g
 
 This page focuses on runtime stalls and dropped-return diagnostics in the path:
 
-```text
-GraphIRReplayStrategy
-  -> TraceExecutor
-  -> CreditDispatchAdapter
-  -> CreditIssuer.issue_graph_credit
-  -> worker request materialization
-  -> CreditCallbackHandler graph return observer
-  -> CreditDispatchAdapter.resolve
+```mermaid
+flowchart TD
+    A[GraphIRReplayStrategy] --> B[TraceExecutor]
+    B --> C[CreditDispatchAdapter]
+    C --> D[CreditIssuer.issue_graph_credit]
+    D --> E[worker request materialization]
+    E --> F[CreditCallbackHandler graph return observer]
+    F --> G[CreditDispatchAdapter.resolve]
 ```
 
 For the architecture view, see `docs/reference/graph-async-dataflow-runtime.md`.
@@ -303,23 +303,14 @@ revisions were retired.
 
 ## Quick decision tree
 
-```text
-Is the process alive with no error?
-  |
-  +-- Is the corpus known to contain long captured gaps?
-  |     |
-  |     +-- Yes: add --benchmark-duration, wait, or use IGNORE_EDGE_DELAYS for diagnostics.
-  |     +-- No: continue.
-  |
-  +-- Was a graph credit issued for the stuck node?
-        |
-        +-- No / unknown: enable EXECUTOR_WATCHDOG_TIMEOUT and inspect channel readiness.
-        |
-        +-- Yes: did a matching CreditReturn arrive?
-              |
-              +-- No: investigate worker crash, lost return, graph observer, adapter registry.
-              |
-              +-- Yes but dropped: inspect unknown instance/waiter logs and correlation fields.
-              |
-              +-- Yes with error: debug worker materialization or server error body.
+```mermaid
+flowchart TD
+    A{Is the process alive with no error?} --> B{Long captured gaps<br/>known in the corpus?}
+    B -->|Yes| B1[Add --benchmark-duration, wait,<br/>or set IGNORE_EDGE_DELAYS for diagnostics]
+    B -->|No| C{Was a graph credit issued<br/>for the stuck node?}
+    C -->|No / unknown| C1[Enable EXECUTOR_WATCHDOG_TIMEOUT<br/>and inspect channel readiness]
+    C -->|Yes| D{Did a matching CreditReturn arrive?}
+    D -->|No| D1[Investigate worker crash, lost return,<br/>graph observer, adapter registry]
+    D -->|Yes but dropped| D2[Inspect unknown instance/waiter logs<br/>and correlation fields]
+    D -->|Yes with error| D3[Debug worker materialization<br/>or server error body]
 ```

@@ -81,6 +81,44 @@ def read_node_envelope(
     return orjson.loads(raw)
 
 
+def _slot_value(slot_resolver: Callable[[int], Any], src: int) -> Any:
+    """Resolve one pooled slot: the reply, or None for a FAILED/EMPTY sentinel."""
+    from aiperf.graph.dynamic_pool import GraphPoolMissingError, GraphPoolSentinel
+
+    value = slot_resolver(src)
+    if value is None:
+        raise GraphPoolMissingError(src)
+    if isinstance(value, GraphPoolSentinel):
+        return None
+    return value
+
+
+def _slot_message(
+    slot_resolver: Callable[[int], Any], src: int
+) -> dict[str, Any] | None:
+    """The producer's pooled reply as an assistant message, or None to omit it."""
+    reply = _slot_value(slot_resolver, src)
+    if reply is None:
+        return None  # FAILED/EMPTY producer: deliberate omission
+    if reply.message_json:
+        return orjson.loads(reply.message_json)
+    return {"role": "assistant", "content": reply.text}
+
+
+def _composed_message(
+    slot_resolver: Callable[[int], Any], spec: dict[str, Any]
+) -> dict[str, Any]:
+    """One message whose content concatenates static text parts and slot texts."""
+    parts: list[str] = []
+    for part in spec["parts"]:
+        if "t" in part:
+            parts.append(part["t"])
+            continue
+        reply = _slot_value(slot_resolver, part["sv"])
+        parts.append(reply.text if reply is not None else "")
+    return {"role": spec["role"], "content": "".join(parts)}
+
+
 def _assemble_items(
     client: GraphSegmentUnifiedClient,
     items: list[dict[str, Any]],
@@ -100,41 +138,16 @@ def _assemble_items(
     broken stickiness or backstop eviction is a loud trace error, never a
     default.
     """
-    from aiperf.graph.dynamic_pool import (
-        GraphCapturedReply,
-        GraphPoolMissingError,
-        GraphPoolSentinel,
-    )
-
-    def _slot_value(src: int) -> GraphCapturedReply | None:
-        value = slot_resolver(src)
-        if value is None:
-            raise GraphPoolMissingError(src)
-        if isinstance(value, GraphPoolSentinel):
-            return None
-        return value
-
     messages: list[dict[str, Any]] = []
     for token in items:
         if "h" in token:
             messages.extend(client.materialize_handles([token["h"]]))
         elif "s" in token:
-            reply = _slot_value(token["s"]["src"])
-            if reply is None:
-                pass  # FAILED/EMPTY producer: deliberate omission
-            elif reply.message_json:
-                messages.append(orjson.loads(reply.message_json))
-            else:
-                messages.append({"role": "assistant", "content": reply.text})
+            message = _slot_message(slot_resolver, token["s"]["src"])
+            if message is not None:
+                messages.append(message)
         elif "m" in token:
-            parts: list[str] = []
-            for part in token["m"]["parts"]:
-                if "t" in part:
-                    parts.append(part["t"])
-                else:
-                    reply = _slot_value(part["sv"])
-                    parts.append(reply.text if reply is not None else "")
-            messages.append({"role": token["m"]["role"], "content": "".join(parts)})
+            messages.append(_composed_message(slot_resolver, token["m"]))
         else:
             raise ValueError(f"unknown assembly item {token!r}")
     if Environment.GRAPH.MERGE_CONSECUTIVE_USER:
@@ -343,11 +356,11 @@ def stamp_cache_bust_marker(
     """Stamp the FIRST_TURN_PREFIX cache-bust marker on the wire payload.
 
     The marker is PER-TRACE-INSTANCE: every dispatch of one trace instance
-    (``credit.trace_id``, e.g. ``t-1#0`` -- including its nested/subagent
+    (``credit.trace_id``, e.g. ``t-1::ab12`` -- including its nested/subagent
     dispatches, which share the same ``trace_id``) carries the SAME marker, so
     the instance's own conversation prefix stays consistent and prefix-caches
     WITHIN the instance. Distinct instances get distinct markers (cross-instance
-    bust), and a recycled template (a fresh instance id like ``t-1#1``) mints a
+    bust), and a recycled template (a fresh instance id like ``t-1::cd34``) mints a
     fresh marker. Because the marker is deterministic from ``(benchmark_id,
     trace_instance_id)``, the stateless worker needs no shared ledger to agree
     across dispatches.
@@ -395,22 +408,23 @@ def uniquify_dynamo_session_headers(
     still-running siblings. Mirror of :func:`stamp_cache_bust_marker`'s
     placement -- the worker is the only party that knows the instance id.
 
-    Both identity headers get the SAME deterministic ``#<phase>.<suffix>``
-    suffix derived from ``trace_instance_id`` (``t-1#0.0`` -> ``0.0``) and
-    ``phase_variant``, so parent-child linkage WITHIN an instance is preserved
+    Both identity headers get the SAME deterministic
+    ``::{phase_variant}-{instance_nonce}`` suffix, where the nonce is the part
+    of ``trace_instance_id`` after ``::`` (``t-1::ab12`` -> ``ab12``), so
+    parent-child linkage WITHIN an instance is preserved
     while distinct instances -- and a warmup instance vs the profiling
     instance of the same ``(lane, pass)`` slot -- never collide.
     ``x-dynamo-session-final`` is forwarded untouched: each instance dispatches
     its own copy of the session's last turn, closing only its own session.
 
     No-op (input returned as-is) when there are no headers, no dynamo identity
-    header, or no ``#`` instance suffix on ``trace_instance_id`` -- plain
+    header, or no ``::`` instance suffix on ``trace_instance_id`` -- plain
     (non-instanced) replay is unaffected.
 
     Args:
         extra_headers: The node envelope's per-node HTTP headers, or ``None``.
         trace_instance_id: The credit's trace INSTANCE id
-            (``{template}#{lane}.{pass}``); ``None`` / suffix-less ids disable
+            (``{template}::{nonce}``); ``None`` / suffix-less ids disable
             the transform.
         phase_variant: The credit's graph phase variant (``"profiling"`` /
             ``"warmup"``); folded into the suffix so warmup and profiling

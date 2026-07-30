@@ -119,7 +119,7 @@ def test_non_graph_run_returns_none(monkeypatch: pytest.MonkeyPatch) -> None:
         param(_no_broadcast, False, "GraphSegmentClientMetadata", id="no_broadcast_metadata"),
         param(_advertised_but_absent, False, "missing", id="advertised_file_absent"),
         param(_corrupt_sidecar, False, "unreadable", id="corrupt_sidecar_bytes"),
-        param(_valid_sidecar, True, "cross-check", id="trace_index_mismatch"),
+        param(_valid_sidecar, True, "cross-check", id="index_check_verdict_false_raises"),
     ],
 )  # fmt: skip
 def test_graph_run_sidecar_faults_raise_invalid_state(
@@ -158,3 +158,68 @@ async def test_notification_handler_stores_graph_client_metadata(
     assert tm._graph_client_metadata is not None
     assert tm._graph_client_metadata.sidecar_path == sidecar
     assert tm._dataset_configured_event.is_set()
+
+
+class _FakeClient:
+    """Minimal stand-in for ``GraphSegmentUnifiedClient``."""
+
+    def __init__(self, offsets: dict[str, dict[str, list[int]]]) -> None:
+        self._node_offsets = offsets
+        self.closed = False
+
+    def open(self) -> "_FakeClient":
+        return self
+
+    def close(self) -> None:
+        self.closed = True
+
+
+def _patch_store(
+    monkeypatch: pytest.MonkeyPatch, offsets: dict[str, dict[str, list[int]]]
+) -> _FakeClient:
+    """Make the unified store exist and open onto ``offsets``."""
+    client = _FakeClient(offsets)
+    monkeypatch.setattr(
+        "aiperf.dataset.graph_segment_unified_store._unified_dir",
+        lambda base_path, benchmark_id: Path("/"),
+    )
+    monkeypatch.setattr(
+        "aiperf.dataset.graph_segment_unified_store.GraphSegmentUnifiedClient",
+        lambda base_path, benchmark_id: client,
+    )
+    return client
+
+
+def test_unparseable_store_inner_key_fails_index_check(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A store that opens but whose ordinals do not decode IS a divergence."""
+    # Previously the decode ran inside the same blanket ``except Exception:
+    # return True`` as the open probe, so a malformed manifest key silently
+    # reported "index check passed" -- the exact failure this gate exists for.
+    tm = _make_tm(_graph_meta(tmp_path, tmp_path / "graph_meta.msgpack"))
+    client = _patch_store(monkeypatch, {"t-7": {"not-an-ordinal:base": [0, 1]}})
+    pg = ParsedGraph(graph=GraphRecord(), traces=[TraceRecord(id="t-7")])
+    assert tm._sidecar_passes_index_check(pg, tmp_path) is False
+    assert client.closed
+
+
+def test_unreachable_store_still_accepts_the_sidecar(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A store that cannot be opened remains "not reachable", not a divergence."""
+    tm = _make_tm(_graph_meta(tmp_path, tmp_path / "graph_meta.msgpack"))
+    monkeypatch.setattr(
+        "aiperf.dataset.graph_segment_unified_store._unified_dir",
+        lambda base_path, benchmark_id: Path("/"),
+    )
+
+    def _boom(base_path: Path, benchmark_id: str):
+        raise OSError("store gone")
+
+    monkeypatch.setattr(
+        "aiperf.dataset.graph_segment_unified_store.GraphSegmentUnifiedClient",
+        _boom,
+    )
+    pg = ParsedGraph(graph=GraphRecord(), traces=[TraceRecord(id="t-7")])
+    assert tm._sidecar_passes_index_check(pg, tmp_path) is True

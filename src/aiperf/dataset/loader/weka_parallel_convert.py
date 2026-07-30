@@ -303,7 +303,10 @@ def _init_worker(args: _WekaWorkerInitArgs) -> None:
             args.tokenizer_name,
             trust_remote_code=args.trust_remote_code,
             revision=args.revision,
-            resolve_alias=False,
+            # Must match _tokenizer_preload's resolve_alias=True: a preload hit
+            # and this fallback miss have to load the SAME tokenizer for an
+            # aliased name, or the two paths tokenize the corpus differently.
+            resolve_alias=True,
         )
 
     _worker_state = _WekaWorkerState(

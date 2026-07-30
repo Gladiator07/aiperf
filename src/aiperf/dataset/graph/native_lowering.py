@@ -273,51 +273,93 @@ def _analyze_dynamic_refs(parsed: ParsedGraph) -> _LoweringPlan:
                         f"the reader while the producer is still in flight)"
                     )
             if ch in block_refs and ch not in array_refs[nid]:
-                if len(others) > 1:
-                    raise NotImplementedError(
-                        f"{loc}: '@{ch}' block ref has multiple writers "
-                        f"{others}; overwrite channels latch a single writer "
-                        f"for the trace lifetime"
-                    )
-                if any(ch in t.initial_state for t in parsed.traces):
-                    raise NotImplementedError(
-                        f"{loc}: '@{ch}' block ref channel is both init-seeded "
-                        f"and written by '{others[0]}'; the init value is never "
-                        f"observable past the completion gate — remove one "
-                        f"source"
-                    )
-                plan.block_slots[(nid, ch)] = others[0]
+                plan.block_slots[(nid, ch)] = _resolve_block_slot_writer(
+                    loc, ch, others, parsed=parsed
+                )
             else:
-                _gate_array_splice_shape(loc, nid, node, ch, writers)
-                ordered = _ordered_writer_chain(loc, ch, others, ancestors, anchored)
-                for i, w in enumerate(ordered[1:], start=1):
-                    if ch not in array_refs[w]:
-                        raise NotImplementedError(
-                            f"{loc}: '@{ch}' writers must chain through reads — "
-                            f"writer '{w}' does not itself splice '@{ch}', so "
-                            f"its commit order after "
-                            f"'{ordered[i - 1]}' is not gated"
-                        )
-                # The ROOT writer has no committed ancestor writers, so the
-                # reader-side Gate A above never runs for it; a non-leading
-                # (or repeated) '@{ch}' there would survive to _delta_messages,
-                # which drops only a LEADING splice and re-expands the init
-                # seed for anything else — silently duplicating it in every
-                # reader's reconstruction.
-                for w in ordered:
-                    _gate_array_splice_shape(
-                        f"graph.nodes.{w}.prompt", w, graph.nodes[w], ch, writers
-                    )
-                plan.array_slots[(nid, ch)] = ordered
+                plan.array_slots[(nid, ch)] = _resolve_array_slot_chain(
+                    loc,
+                    nid,
+                    node,
+                    ch,
+                    others,
+                    graph=graph,
+                    writers=writers,
+                    ancestors=ancestors,
+                    anchored=anchored,
+                    array_refs=array_refs,
+                )
             plan.capture_nodes.update(others)
             plan.injected_inputs.setdefault(nid, {})[ch] = len(others)
 
-    _gate_init_bearing_root_reads(parsed, plan, writers, adj, array_refs)
+    _gate_init_bearing_root_reads(parsed, plan, writers, adj=adj, array_refs=array_refs)
     return plan
 
 
+def _resolve_block_slot_writer(
+    loc: str,
+    ch: str,
+    others: list[str],
+    *,
+    parsed: ParsedGraph,
+) -> str:
+    """The single latched writer of a block-ref channel, or gate."""
+    if len(others) > 1:
+        raise NotImplementedError(
+            f"{loc}: '@{ch}' block ref has multiple writers "
+            f"{others}; overwrite channels latch a single writer "
+            f"for the trace lifetime"
+        )
+    if any(ch in t.initial_state for t in parsed.traces):
+        raise NotImplementedError(
+            f"{loc}: '@{ch}' block ref channel is both init-seeded "
+            f"and written by '{others[0]}'; the init value is never "
+            f"observable past the completion gate — remove one "
+            f"source"
+        )
+    return others[0]
+
+
+def _resolve_array_slot_chain(
+    loc: str,
+    nid: str,
+    node: LlmNode,
+    ch: str,
+    others: list[str],
+    *,
+    graph: GraphRecord,
+    writers: dict[str, list[str]],
+    ancestors: dict[str, set[str]],
+    anchored: set[tuple[str, str]],
+    array_refs: dict[str, set[str]],
+) -> list[str]:
+    """The completion-ordered writer chain of an array-splice channel, or gate."""
+    _gate_array_splice_shape(loc, nid, node, ch, writers=writers)
+    ordered = _ordered_writer_chain(
+        loc, ch, others, ancestors=ancestors, anchored=anchored
+    )
+    for i, w in enumerate(ordered[1:], start=1):
+        if ch not in array_refs[w]:
+            raise NotImplementedError(
+                f"{loc}: '@{ch}' writers must chain through reads — "
+                f"writer '{w}' does not itself splice '@{ch}', so "
+                f"its commit order after "
+                f"'{ordered[i - 1]}' is not gated"
+            )
+    # The ROOT writer has no committed ancestor writers, so the reader-side
+    # Gate A above never runs for it; a non-leading (or repeated) '@{ch}' there
+    # would survive to _delta_messages, which drops only a LEADING splice and
+    # re-expands the init seed for anything else — silently duplicating it in
+    # every reader's reconstruction.
+    for w in ordered:
+        _gate_array_splice_shape(
+            f"graph.nodes.{w}.prompt", w, graph.nodes[w], ch, writers=writers
+        )
+    return ordered
+
+
 def _gate_array_splice_shape(
-    loc: str, nid: str, node: LlmNode, ch: str, writers: dict[str, list[str]]
+    loc: str, nid: str, node: LlmNode, ch: str, *, writers: dict[str, list[str]]
 ) -> None:
     """Gate A: a slot channel's ``@C`` array-splice must be single, and leading
     for any node that also writes ``C``.
@@ -354,6 +396,7 @@ def _gate_init_bearing_root_reads(
     parsed: ParsedGraph,
     plan: _LoweringPlan,
     writers: dict[str, list[str]],
+    *,
     adj: dict[str, set[str]],
     array_refs: dict[str, set[str]],
 ) -> None:
@@ -401,6 +444,7 @@ def _ordered_writer_chain(
     loc: str,
     channel: str,
     writer_ids: list[str],
+    *,
     ancestors: dict[str, set[str]],
     anchored: set[tuple[str, str]],
 ) -> list[str]:
@@ -438,7 +482,7 @@ def _stamp_graph(
     trace: TraceRecord | None,
 ) -> GraphRecord:
     stamped = {
-        nid: _stamp_node(pool, nid, node, graph.nodes, plan, trace)
+        nid: _stamp_node(pool, nid, node, nodes=graph.nodes, plan=plan, trace=trace)
         for nid, node in graph.nodes.items()
     }
     return msgspec.structs.replace(graph, nodes=stamped)
@@ -448,11 +492,14 @@ def _stamp_node(
     pool: SegmentPool,
     node_id: str,
     node: LlmNode,
+    *,
     nodes: dict[str, LlmNode],
     plan: _LoweringPlan,
     trace: TraceRecord | None,
 ) -> LlmNode:
-    assembly = _assemble_prompt(pool, node_id, node, nodes, plan, trace)
+    assembly = _assemble_prompt(
+        pool, node_id, node, nodes=nodes, plan=plan, trace=trace
+    )
     segment_ids = [token["seg"] for token in assembly if "seg" in token]
     if not assembly:
         raise NotImplementedError(
@@ -490,10 +537,94 @@ def _upsert_inputs(
     return out
 
 
+def _validate_message_role_shape(loc: str, item: dict[str, Any]) -> str:
+    """Validate an authored message dict and return its role.
+
+    Both the node-payload and conversation-delta lowering paths accept the same
+    ``{"role", "content"}`` shape, so the shape check lives here rather than
+    drifting between the two callers.
+    """
+    role = item.get("role")
+    if not isinstance(role, str) or not role:
+        raise NotImplementedError(
+            f"{loc}: message items require a non-empty 'role' string"
+        )
+    extra_keys = sorted(set(item) - {"role", "content"})
+    if extra_keys:
+        raise NotImplementedError(
+            f"{loc}: message keys {extra_keys} are not representable in "
+            f"the unified store (role/content only); dropping them "
+            f"silently would corrupt the authored wire bytes"
+        )
+    return role
+
+
+def _message_item_token(
+    loc: str,
+    node_id: str,
+    item: dict[str, Any],
+    *,
+    plan: _LoweringPlan,
+    trace: TraceRecord | None,
+) -> dict[str, Any]:
+    """Lower one authored message item.
+
+    Returns ``{"m": ...}`` for a slot-carrying composed message, or
+    ``{"seg": {"role", "content"}}`` for a fully static message the caller
+    interns into the pool.
+    """
+    role = _validate_message_role_shape(loc, item)
+    parts = _content_parts(loc, node_id, item.get("content"), plan=plan, trace=trace)
+    if any("sv" in part for part in parts):
+        return {"m": {"role": role, "parts": parts}}
+    return {"seg": {"role": role, "content": "".join(part["t"] for part in parts)}}
+
+
+def _splice_tokens(
+    loc: str,
+    node_id: str,
+    item: str,
+    *,
+    nodes: dict[str, LlmNode],
+    plan: _LoweringPlan,
+    trace: TraceRecord | None,
+) -> list[dict[str, Any]]:
+    """Expand one ``@channel`` splice into ordered tokens.
+
+    Yields ``{"seg": {"role", "content"}}`` for each static message the caller
+    interns (init messages, then each writer's authored delta) and
+    ``{"s": {"src": writer}}`` for each writer's reply slot.
+    """
+    channel = _channel_ref(item)
+    if channel is None:
+        raise NotImplementedError(
+            f"{loc}: top-level string items must be '@channel' messages splices"
+        )
+    writer_chain = plan.array_slots.get((node_id, channel))
+    if writer_chain is None:
+        return [
+            {"seg": message}
+            for message in _init_messages(channel, trace, required=True)
+        ]
+    tokens: list[dict[str, Any]] = [
+        {"seg": message} for message in _init_messages(channel, trace, required=False)
+    ]
+    for writer in writer_chain:
+        tokens.extend(
+            {"seg": message}
+            for message in _delta_messages(
+                writer, nodes[writer], channel, plan=plan, trace=trace
+            )
+        )
+        tokens.append({"s": {"src": writer}})
+    return tokens
+
+
 def _assemble_prompt(
     pool: SegmentPool,
     node_id: str,
     node: LlmNode,
+    *,
     nodes: dict[str, LlmNode],
     plan: _LoweringPlan,
     trace: TraceRecord | None,
@@ -523,47 +654,19 @@ def _assemble_prompt(
 
     for item in node.prompt:
         if isinstance(item, str):
-            channel = _channel_ref(item)
-            if channel is None:
-                raise NotImplementedError(
-                    f"{loc}: top-level string items must be '@channel' messages splices"
-                )
-            writer_chain = plan.array_slots.get((node_id, channel))
-            if writer_chain is None:
-                for message in _init_messages(channel, trace, required=True):
-                    _intern(message)
-            else:
-                for message in _init_messages(channel, trace, required=False):
-                    _intern(message)
-                for writer in writer_chain:
-                    for message in _delta_messages(
-                        writer, nodes[writer], channel, plan, trace
-                    ):
-                        _intern(message)
-                    assembly.append({"s": {"src": writer}})
+            for token in _splice_tokens(
+                loc, node_id, item, nodes=nodes, plan=plan, trace=trace
+            ):
+                if "s" in token:
+                    assembly.append(token)
+                else:
+                    _intern(token["seg"])
         elif isinstance(item, dict):
-            role = item.get("role")
-            if not isinstance(role, str) or not role:
-                raise NotImplementedError(
-                    f"{loc}: message items require a non-empty 'role' string"
-                )
-            extra_keys = sorted(set(item) - {"role", "content"})
-            if extra_keys:
-                raise NotImplementedError(
-                    f"{loc}: message keys {extra_keys} are not representable in "
-                    f"the unified store (role/content only); dropping them "
-                    f"silently would corrupt the authored wire bytes"
-                )
-            parts = _content_parts(loc, node_id, item.get("content"), plan, trace)
-            if any("sv" in part for part in parts):
-                assembly.append({"m": {"role": role, "parts": parts}})
+            token = _message_item_token(loc, node_id, item, plan=plan, trace=trace)
+            if "m" in token:
+                assembly.append(token)
             else:
-                _intern(
-                    {
-                        "role": role,
-                        "content": "".join(part["t"] for part in parts),
-                    }
-                )
+                _intern(token["seg"])
         else:
             raise NotImplementedError(
                 f"{loc}: unsupported prompt item type "
@@ -576,6 +679,7 @@ def _content_parts(
     loc: str,
     node_id: str,
     content: Any,
+    *,
     plan: _LoweringPlan,
     trace: TraceRecord | None,
 ) -> list[dict[str, Any]]:
@@ -607,6 +711,7 @@ def _delta_messages(
     writer_id: str,
     writer: LlmNode,
     channel: str,
+    *,
     plan: _LoweringPlan,
     trace: TraceRecord | None,
 ) -> list[dict[str, str]]:
@@ -641,18 +746,10 @@ def _delta_messages(
                 )
             out.extend(_init_messages(ch2, trace, required=True))
         elif isinstance(item, dict):
-            role = item.get("role")
-            if not isinstance(role, str) or not role:
-                raise NotImplementedError(
-                    f"{loc}: message items require a non-empty 'role' string"
-                )
-            extra_keys = sorted(set(item) - {"role", "content"})
-            if extra_keys:
-                raise NotImplementedError(
-                    f"{loc}: message keys {extra_keys} are not representable in "
-                    f"the unified store (role/content only)"
-                )
-            parts = _content_parts(loc, writer_id, item.get("content"), plan, trace)
+            role = _validate_message_role_shape(loc, item)
+            parts = _content_parts(
+                loc, writer_id, item.get("content"), plan=plan, trace=trace
+            )
             if any("sv" in part for part in parts):
                 raise NotImplementedError(
                     f"{loc}: a conversation writer's delta may not splice a live "

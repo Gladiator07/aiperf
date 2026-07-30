@@ -116,9 +116,16 @@ All materialization paths apply the node's own outer fields after rebuilding
 ### Unified store paths
 
 The unified interned store is the SOLE graph store shape: every graph build
-(one streaming store build, with an eager interned drain (slot fallback) for
-slot-carrying graphs) writes it, and
-the worker reads nothing else. `_graph_unified_reader()` attempts to open one
+writes it, and the worker reads nothing else. Both formats take the same route
+in-process -- `dynamo_trace` and native graphs parse once and drain that single
+parse through the eager interned drain (in-process there is no worker pool to
+fan out to, and the interned drain is the only one that persists dynamic-slot
+envelopes). `dynamo_trace` additionally writes through via `direct_store`, so
+the interned drain no-ops over an already-empty pool (manifests are still
+written). The payload-stream drain
+(`build_unified_trie_store_from_payloads`) builds a byte-identical store for
+slot-free graphs -- pinned by the eager-vs-stream parity suites -- and is
+retained for future worker-pool producers. `_graph_unified_reader()` attempts to open one
 `GraphSegmentUnifiedClient` for the run's `benchmark_id` on the first credit; the
 client carries both the addressing face (`get_node_envelope`) and the content face
 (`materialize_handles` / `build_request_body_handles`). There is no build-side

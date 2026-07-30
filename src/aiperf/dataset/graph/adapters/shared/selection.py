@@ -24,71 +24,14 @@ N-eligible-plus-rejected-so-far candidates are ever examined; the returned
 
 from __future__ import annotations
 
-from collections.abc import Iterable
-from dataclasses import dataclass
-from typing import TypeVar
-
 from aiperf.common.aiperf_logger import AIPerfLogger
 
-_T = TypeVar("_T")
+# The selection primitive itself is schema-only and identical to the trace
+# loader's, so the graph plane REUSES it rather than keeping a second copy in
+# sync; only the summary log line below is graph-specific.
+from aiperf.dataset.loader.selection import SelectionStats, filter_then_cap
 
 _logger = AIPerfLogger(__name__)
-
-
-@dataclass(slots=True)
-class SelectionStats:
-    """Tally of one filter-then-cap selection pass, for the load-summary report.
-
-    ``scanned`` counts candidates examined (fewer than the corpus size when the
-    cap short-circuits the scan); ``rejected_by_maxctx`` counts those dropped
-    for exceeding ``max_context_length``; ``largest_observed`` is the peak
-    context seen across every scanned candidate (eligible or not); ``eligible``
-    counts candidates that passed the filter and were kept; ``loaded`` is the
-    number ultimately handed to the build (``eligible`` under early-stop, since
-    the scan halts exactly when the cap is filled).
-    """
-
-    scanned: int = 0
-    rejected_by_maxctx: int = 0
-    largest_observed: int = 0
-    eligible: int = 0
-    loaded: int = 0
-
-
-def filter_then_cap(
-    candidates: Iterable[tuple[_T, int]],
-    *,
-    num_dataset_entries: int | None,
-    max_context_length: int | None,
-) -> tuple[list[_T], SelectionStats]:
-    """Filter ``candidates`` by peak context, then cap to the first N eligible.
-
-    ``candidates`` yields ``(item, peak_context)`` pairs in the adapter's
-    DETERMINISTIC scan order (dir files sorted by name, HF rows in stream order,
-    dynamo trees sorted by root session id). It should be LAZY: this function
-    stops pulling from it the moment ``num_dataset_entries`` eligible items are
-    kept, so a capped load never computes peaks for the whole corpus.
-
-    ``max_context_length is None`` disables the filter (every candidate is
-    eligible); ``num_dataset_entries is None`` disables the cap (every eligible
-    candidate is kept). Returns the kept items in scan order plus the
-    :class:`SelectionStats` for the scanned prefix.
-    """
-    stats = SelectionStats()
-    kept: list[_T] = []
-    for item, peak in candidates:
-        stats.scanned += 1
-        if peak > stats.largest_observed:
-            stats.largest_observed = peak
-        if max_context_length is not None and peak > max_context_length:
-            stats.rejected_by_maxctx += 1
-            continue
-        stats.eligible += 1
-        kept.append(item)
-        if num_dataset_entries is not None and len(kept) >= num_dataset_entries:
-            break
-    stats.loaded = len(kept)
-    return kept, stats
 
 
 def log_selection_summary(

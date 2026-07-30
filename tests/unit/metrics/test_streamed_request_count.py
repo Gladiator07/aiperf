@@ -8,7 +8,7 @@ from pytest import approx, param
 from aiperf.common.constants import STREAMED_REQUEST_COUNT_TAG, STREAMED_REQUEST_TAG
 from aiperf.common.enums import MetricConsoleGroup, MetricFlags
 from aiperf.common.exceptions import NoMetricValue
-from aiperf.common.models import ParsedResponseRecord
+from aiperf.common.models import ErrorDetails, ParsedResponseRecord
 from aiperf.metrics.accumulator import MetricsAccumulator
 from aiperf.metrics.metric_dicts import MetricRecordDict
 from aiperf.metrics.metric_registry import MetricRegistry
@@ -100,6 +100,14 @@ class TestStreamedRequestPredicate:
         """Only streamed records carry a per-record predicate value."""
         results = run_simple_metrics_pipeline(_mixed_records(), STREAMED_REQUEST_TAG)
         assert results[STREAMED_REQUEST_TAG] == [1, 1]
+
+    def test_predicate_allows_invalid_streamed_record(self) -> None:
+        """The predicate deliberately represents streaming-mode error records too."""
+        error = create_record(start_ns=100, responses=[], streamed=True)
+        error.request.error = ErrorDetails(type="TestError", message="request failed")
+
+        assert error.valid is False
+        assert StreamedRequestMetric().parse_record(error, MetricRecordDict()) == 1
 
     @pytest.mark.asyncio
     async def test_predicate_absent_from_summary_export(self) -> None:

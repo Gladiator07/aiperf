@@ -255,8 +255,15 @@ class TestGraphFirstTokenObserver:
 
 class TestFirstTokenPrefillStatGuard:
     @pytest.mark.asyncio
-    async def test_prefill_counter_not_touched_when_limiting_disabled(self) -> None:
-        """With prefill limiting off, the released counter stays put but observation continues."""
+    async def test_prefill_counter_released_even_when_limiting_disabled(self) -> None:
+        """The released counter advances without prefill limiting, and observation continues.
+
+        ``in_flight_prefills`` is ``requests_sent - prefills_released``, so gating
+        the release on ``prefill_limiting_enabled`` pinned it at ``requests_sent``
+        forever on any streaming run without ``--prefill-concurrency``. This site
+        and the returned-without-TTFT site are mutually exclusive (at most one
+        FirstToken per credit), so releasing unconditionally cannot double-count.
+        """
         handler, concurrency, progress = _make_handler(prefill_enabled=False)
         seen: list[FirstToken] = []
         handler.set_graph_first_token_observer(seen.append)
@@ -264,9 +271,7 @@ class TestFirstTokenPrefillStatGuard:
         ft = _graph_first_token()
         await handler.on_first_token(ft)
 
-        progress.increment_prefill_released.assert_not_called()
-        # Slot release is internally guarded, so it is harmless if invoked; the
-        # counter is the observable that must not advance.
+        progress.increment_prefill_released.assert_called_once()
         assert seen == [ft]
 
     @pytest.mark.asyncio

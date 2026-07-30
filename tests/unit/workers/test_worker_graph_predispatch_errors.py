@@ -49,6 +49,10 @@ async def test_store_missing_credit_emits_error_record() -> None:
     assert ctx.error is store_error
     # Nothing was dispatched to the inference server.
     self.inference_client.send_request.assert_not_awaited()
+    # The drop-message path appends a SECOND record for the same credit unless
+    # this early return marks the record as already emitted, which desyncs the
+    # RecordsManager completion barrier.
+    assert ctx.record_emitted is True
 
 
 @pytest.mark.asyncio

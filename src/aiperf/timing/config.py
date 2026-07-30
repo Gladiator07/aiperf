@@ -160,13 +160,9 @@ class TimingConfig(AIPerfBaseModel):
 
         # Graph IR workloads replay a conversation DAG via
         # ``GraphIRReplayStrategy`` (TimingMode.GRAPH_IR), not the linear
-        # per-turn timing modes. Read the memoized single-source resolution so
-        # BOTH the warmup and profiling phases select the graph strategy;
-        # non-graph workloads are unchanged. An explicit, graph-incompatible
-        # ``--custom-dataset-type`` takes PRECEDENCE over the detection -- a
-        # user who pinned a different loader is never silently rerouted to the
-        # graph pipeline. The veto composes OVER the accessor (behavior this
-        # module alone owns), it is not absorbed into it.
+        # per-turn timing modes. Every plane uses the memoized structural
+        # resolution, so an auto-detected graph input cannot have its build and
+        # schedule paths disagree. Non-graph workloads are unchanged.
         from aiperf.config.phases import resolve_graph_tstar_ratio
         from aiperf.dataset.graph.workload_detect import (
             _resolve_graph_max_context,
@@ -174,9 +170,7 @@ class TimingConfig(AIPerfBaseModel):
             resolve_graph_workload,
         )
 
-        is_graph = resolve_graph_workload(
-            run
-        ) is not None and not _explicit_non_graph_format(run)
+        is_graph = resolve_graph_workload(run) is not None
 
         first_profiling = profiling_phases[0] if profiling_phases else None
         graph_fields: dict[str, Any] = {}
@@ -625,32 +619,6 @@ def _phase_request_rate(phase: PhaseConfig) -> float | None:
 def _phase_arrival_pattern(phase: PhaseConfig) -> ArrivalPattern:
     """Map a phase type to its arrival pattern."""
     return _PHASE_TYPE_TO_ARRIVAL_PATTERN.get(phase.type, ArrivalPattern.POISSON)
-
-
-def _explicit_non_graph_format(run: BenchmarkRun) -> bool:
-    """True when the run pins an explicit, graph-incompatible dataset format.
-
-    The graph workload is auto-detected by a file-content sniff
-    (``workload_detect.resolve_graph_workload``); there is no dedicated value in
-    ``DatasetFormat``. A bare ``--input-file trace.jsonl`` run resolves to the
-    default ``DatasetFormat.SINGLE_TURN``, so we treat SINGLE_TURN as "unset --
-    let the sniff decide". Any OTHER resolved format means the user explicitly
-    pinned a different loader (``--custom-dataset-type multi_turn`` /
-    ``mooncake_trace`` / ...), which must take PRECEDENCE over the sniff -- the
-    run is NOT silently rerouted to the graph IR pipeline. Returns False for any
-    non-file dataset (no ``format`` attribute) so synthetic / public runs are
-    unaffected.
-    """
-    from aiperf.common.enums import DatasetFormat
-
-    try:
-        dataset = run.cfg.get_default_dataset()
-    except (IndexError, AttributeError):
-        return False
-    fmt = getattr(dataset, "format", None)
-    if fmt is None:
-        return False
-    return fmt != DatasetFormat.SINGLE_TURN
 
 
 def _reject_graph_incompatible_phases(

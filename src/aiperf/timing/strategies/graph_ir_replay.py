@@ -102,22 +102,26 @@ def first_token_sources(graph: GraphRecord) -> frozenset[str]:
 def _chain_key(node_id: str) -> str:
     """Return the per-session chain key a trie node id belongs to.
 
-    Both live trie producers mint node ids as ``{chain_prefix}_{ordinal}`` --
-    one linear chain per recorded session: the weka walk emits ``{trace_id}:{k}``
-    for the root request list and ``r_1_0``/``r_1_1`` for the subagent spawned
-    at index 1 (``adapters/weka/trie_build._walk``), and the dynamo lowering
-    emits ``{session_id}:{k}`` per session
-    (``adapters/dynamo/trie_lowering``). Stripping the final ``_``-delimited
-    token therefore recovers the enclosing session chain (root chain + each
-    subagent chain) -- the same per-session decomposition the trie build's
-    recorded structure encodes. Chain identity must come from node ids because
-    the sidecar-loaded timing plane strips ``metadata["trie"]`` contents (hash
-    ids / segment paths), leaving ids + edges as the only runtime chain signal,
-    and the interval-order edges are cross-chain ordering edges, not session
-    boundaries. A node id with no ``_`` forms a defensive singleton chain.
+    The sole live trie producer mints node ids as ``{session_id}:{k}`` -- one
+    linear chain per recorded session, 0-based turn ordinal
+    (``adapters/dynamo/trie_lowering.dynamo_trie_nodes``). Stripping the final
+    ``:``-delimited ordinal therefore recovers the enclosing session chain --
+    the same per-session decomposition the trie build's recorded structure
+    encodes. ``:`` is the right delimiter and ``_`` is NOT: the lowering's
+    ``_guard_session_scopes`` forbids ``:`` inside a recorded session id, while
+    ``_`` is legal inside one -- splitting on ``_`` both failed to split
+    colon-only ids (every chain a singleton, so a live chain looked absent and
+    primed nothing) and merged unrelated sessions that shared an
+    underscore-prefix (``sess_A:0`` and ``sess_B:1`` both keying ``sess``).
+    Chain identity must come from node ids because the sidecar-loaded timing
+    plane strips ``metadata["trie"]`` contents (hash ids / segment paths),
+    leaving ids + edges as the only runtime chain signal, and the
+    interval-order edges are cross-chain ordering edges, not session
+    boundaries. An id with no trailing ``:<digits>`` forms a defensive
+    singleton chain.
     """
-    prefix, sep, _ = node_id.rpartition("_")
-    return prefix if sep else node_id
+    prefix, sep, ordinal = node_id.rpartition(":")
+    return prefix if sep and ordinal.isdigit() else node_id
 
 
 def _warmup_boundary_nodes(graph: GraphRecord, t_star_us: float) -> dict[str, LlmNode]:
@@ -1198,8 +1202,10 @@ class GraphIRReplayStrategy(AIPerfLoggerMixin):
                     recycle_pass = 0
                     while True:
                         self._instances_started += 1
-                        await self._run_instance(trace, lane, recycle_pass)
-                        if self._past_duration_deadline():
+                        refused = await self._run_instance(trace, lane, recycle_pass)
+                        # A refusal means the issuer's stop gate closed (request
+                        # cap / cancel): recycling again would only re-refuse.
+                        if refused or self._past_duration_deadline():
                             return
                         if recycle_is_bounded:
                             # Recycle while the stop-condition gate still admits
@@ -1451,13 +1457,13 @@ class GraphIRReplayStrategy(AIPerfLoggerMixin):
 
         Returns True iff the instance stopped cleanly at the issuer's stop gate.
 
-        The instance id ``f"{trace.id}#{lane_index}.{recycle_pass}"`` is stamped
+        The instance id ``f"{trace.id}::{uuid4().hex}"`` is stamped
         on every credit's ``trace_id`` so the cache-bust marker ROTATES per recycle
         AND decorrelates concurrent lanes that wrapped onto the SAME template (C3 +
         AgentX's per-lane ``trajectory_index`` in the digest), while the build-time
         catalog + graph store mmap stay keyed by the base template id (the
-        worker strips everything after the first ``#``). The id is GLOBALLY UNIQUE
-        per (lane, pass), so two lanes wrapping the same template never collide on
+        worker strips everything after the first ``::``). The id is GLOBALLY UNIQUE
+        per instance, so two lanes wrapping the same template never collide on
         the return-routing registry. Pass 0 uses the lane-salted t* plan (C2);
         recycle passes (>0) run the full t*=0 replay -- AgentX recycle restarts a
         session from turn 0 with no snapshot/t* slice

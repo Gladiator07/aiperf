@@ -13,11 +13,12 @@ from aiperf.common.enums import CreditPhase
 from aiperf.config.dataset.resolver import DatasetResolver
 from aiperf.config.flags.cli_config import CLIConfig
 from aiperf.dataset.graph.adapters.dynamo import from_dynamo_trace
-from aiperf.dataset.graph.models import ParsedGraph
+from aiperf.dataset.graph.models import GraphRecord, LlmNode, ParsedGraph
 from aiperf.plugin.enums import ArrivalPattern, TimingMode
 from aiperf.timing.config import TimingConfig
 from aiperf.timing.graph_ir_source import GraphIRConversationSource
 from aiperf.timing.strategies.graph_ir_replay import (
+    _chain_key,
     _warmup_boundary_nodes,
     rewrite_for_warmup,
 )
@@ -129,12 +130,17 @@ class TestGraphWarmupRuntime:
         self, parsed: ParsedGraph, max_ratio: float
     ) -> None:
         plans = self._plans(parsed, max_ratio)
-        assert plans
+        # Exact, not just non-empty: _warmup_boundary_nodes is also the oracle
+        # below, so a change to the boundary rule would move both sides of that
+        # comparison together and the test would still pass. The fixture is
+        # 5 nodes across two sessions; only sess_A's first node is on the
+        # boundary at either ratio.
+        assert [t for t, _ in plans] == ["sess_A"]
         for trace_id, t_star_us in plans:
             assert t_star_us > 0, trace_id
             warmup = rewrite_for_warmup(parsed, t_star_us)
             boundary = _warmup_boundary_nodes(parsed.graph, t_star_us)
-            assert boundary, trace_id
+            assert sorted(boundary) == ["sess_A:0"], trace_id
             assert set(warmup.graph.nodes) == set(boundary)
             # Flat + START-rooted: one in-edge per surviving boundary node.
             assert len(warmup.graph.edges) == len(warmup.graph.nodes)
@@ -145,3 +151,41 @@ class TestGraphWarmupRuntime:
 
     def test_closed_window_yields_empty_warmup_graph(self, parsed: ParsedGraph) -> None:
         assert not rewrite_for_warmup(parsed, 0).graph.nodes
+
+
+@pytest.mark.parametrize(
+    ("node_id", "expected"),
+    [
+        param("parent:0", "parent", id="colon-ordinal"),
+        param("sess_A:2", "sess_A", id="underscore-inside-session-id"),
+        param("sess_B:11", "sess_B", id="multi-digit-ordinal"),
+        param("bare", "bare", id="no-delimiter-singleton"),
+        param("weird:tail", "weird:tail", id="non-numeric-tail-singleton"),
+    ],
+)  # fmt: skip
+def test_chain_key_splits_on_the_delimiter_the_lowering_mints(
+    node_id: str, expected: str
+) -> None:
+    """Chain keys come from the ``:``-delimited turn ordinal, never from ``_``."""
+    # Splitting on ``_`` made every colon-only id (``parent:0``) a singleton
+    # chain -- so a live chain looked absent and t* warmup primed nothing --
+    # while merging unrelated sessions that shared an underscore prefix.
+    assert _chain_key(node_id) == expected
+
+
+def test_colon_only_corpus_yields_one_boundary_per_session() -> None:
+    """A ``{session}:{k}`` corpus with no underscores still finds live chains."""
+    nodes = {
+        f"{sid}:{k}": LlmNode(
+            prompt=[{"role": "user", "content": "q"}],
+            output=f"{sid}_{k}_out",
+            arrival_offset_us=k * 1000,
+        )
+        for sid in ("parent", "child")
+        for k in range(3)
+    }
+    graph = GraphRecord(nodes=nodes)
+
+    boundary = _warmup_boundary_nodes(graph, t_star_us=1500)
+
+    assert set(boundary) == {"parent:1", "child:1"}

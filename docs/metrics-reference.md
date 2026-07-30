@@ -1600,16 +1600,17 @@ request_count = sum(1 for r in records if r.valid)
 
 **Type:** [Aggregate Metric](#aggregate-metrics)
 
-The total number of requests that were sent in streaming mode (i.e. actually streamed on the wire). This is the streaming denominator displayed beside [Request Count](#request-count): the streaming record metrics ([TTFT](#time-to-first-token-ttft), [TTST](#time-to-second-token-ttst), [TTFO](#time-to-first-output-token-ttfo), [ITL](#inter-token-latency-itl), [ICL](#inter-chunk-latency-icl)) are computed over exactly this subset, not over all requests.
+The total number of requests sent in effective streaming mode. This is the streaming-mode denominator displayed beside [Request Count](#request-count); it counts both successful and failed requests when `RequestRecord.streamed` is true.
 
 **Formula:**
 ```python
-streamed_request_count = sum(1 for r in records if r.valid and r.request.streamed)
+streamed_request_count = sum(1 for r in records if r.request.streamed)
 ```
 
 **Notes:**
-- Membership is per-record: a request counts iff it streamed on the wire (`RequestRecord.streamed`), independent of the global `--streaming` flag. In a graph-IR replay individual recorded nodes stream from their own recorded mode even when the run's global `--streaming` flag is off, so this count can be non-zero without `--streaming`.
-- Omitted from the export entirely when no request streamed (a run with zero streamed requests reports no `streamed_request_count`).
+- Membership is per-record: a request counts iff it was sent in streaming mode (`RequestRecord.streamed`), independent of whether it received a content chunk or ultimately succeeded. In a graph-IR replay individual recorded nodes stream from their own recorded mode even when the run's global `--streaming` flag is off, so this count can be non-zero without `--streaming`.
+- Response-timing metrics such as [TTFT](#time-to-first-token-ttft), [TTST](#time-to-second-token-ttst), [TTFO](#time-to-first-output-token-ttfo), [ITL](#inter-token-latency-itl), and [ICL](#inter-chunk-latency-icl) still require successful content responses; their successful-sample denominators can therefore be smaller than this count.
+- Omitted from the export entirely when no request was sent in streaming mode (a run with zero streamed requests reports no `streamed_request_count`).
 
 ---
 
@@ -1997,7 +1998,7 @@ http_req_chunks_received = trace.response_chunks_count
 
 **Tag:** `theoretical_prefix_cache_hit` · **Unit:** `%` · **Console group:** [`CACHE`](#group-cache) (rendered as `LLM Metrics: Cache`)
 
-The cumulative infinite-cache prefix-hit rate over the trace's KV-block hash ids (Dynamo: recorded `input_sequence_hashes` whenever a record carries replay metadata, per-session virtual block ids otherwise). The shared trie build (`segment_ir.prefix_cache.stamp_theoretical_prefix_cache`) walks every request's `hash_ids` at parse time in recorded global-time order under one shared per-trace seen-set and stamps each node with two integers — leading prefix-cache `hit_blocks` and `total_blocks` — under `LlmNode.metadata["dispatch"]["theoretical_prefix_cache"]`. The seen-set is per trace file even for `hash_id_scope: "global"` corpora (recorded `t` is conversation-relative, so no cross-file ordering exists); under global scope the stamped counts are therefore a lower bound — a block another trace already sent still counts as a miss. The accumulator sums them over valid profiling records:
+The cumulative infinite-cache prefix-hit rate over the trace's KV-block hash ids (Dynamo: recorded `input_sequence_hashes` whenever a record carries replay metadata, per-session virtual block ids otherwise). Hit accounting happens once at ingest time, not at runtime: each request's blocks are walked in recorded global-time order against a single per-trace set of already-seen blocks, yielding a leading-prefix hit-block count and a total-block count per request. The seen-set is scoped to a single emitted trace — one Dynamo session-tree, or one Weka trace file — never the whole corpus. Even for `hash_id_scope: "global"` corpora (recorded `t` is conversation-relative, so no cross-trace ordering exists) the counts are therefore a lower bound — a block another trace already sent still counts as a miss. The accumulator sums the per-request counts over valid profiling records:
 
 ```text
 theoretical_prefix_cache_hit = 100 * sum(hit_blocks) / sum(total_blocks)

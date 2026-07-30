@@ -590,10 +590,16 @@ class PhaseRunner(TaskManagerMixin):
         if not isinstance(strategy, PhaseTeardownStrategyProtocol):
             return
         if self._return_wait_task is not None and not self._return_wait_task.done():
+            # Guarded on the deferred path too: execute_async never retrieves
+            # the task result, so a raising teardown would vanish silently.
             self._return_wait_task.add_done_callback(
-                lambda _task: self.execute_async(strategy.teardown_phase())
+                lambda _task: self.execute_async(self._guarded_teardown(strategy))
             )
             return
+        await self._guarded_teardown(strategy)
+
+    async def _guarded_teardown(self, strategy: PhaseTeardownStrategyProtocol) -> None:
+        """Run ``teardown_phase``, logging rather than propagating a failure."""
         try:
             await strategy.teardown_phase()
         except Exception as exc:
@@ -1185,55 +1191,7 @@ class PhaseRunner(TaskManagerMixin):
                 set_event_on_timeout=False,
             )
             if timed_out:
-                stats = self._progress.create_stats(self._lifecycle)
-                self.warning(
-                    f"Phase {self._config.phase} timed out, cancelling all "
-                    f"credits. Stats: sent={stats.requests_sent}, "
-                    f"completed={stats.requests_completed}, "
-                    f"cancelled={stats.requests_cancelled}, "
-                    f"in_flight={stats.in_flight_requests}"
-                )
-                await self._credit_router.cancel_all_credits()
-                stats = self._progress.create_stats(self._lifecycle)
-                need = (
-                    stats.final_requests_sent
-                    - stats.requests_completed
-                    - stats.requests_cancelled
-                )
-                self.info(
-                    f"Waiting for all cancelled credits to be returned for "
-                    f"phase {self._config.phase}. Need {need} more credits."
-                )
-                if need <= 0:
-                    # Forced-completion path: DAG children are being cancelled
-                    # too, so don't defer on pending branch work here.
-                    self.info(
-                        f"All credits already returned after cancel for phase "
-                        f"{self._config.phase}. Skipping drain wait."
-                    )
-                    self._progress.all_credits_returned_event.set()
-                # Wait with timeout to avoid hanging indefinitely
-                drain_timeout = Environment.TIMING.CANCEL_DRAIN_TIMEOUT
-                try:
-                    await asyncio.wait_for(
-                        self._progress.all_credits_returned_event.wait(),
-                        timeout=drain_timeout,
-                    )
-                    self.info(
-                        f"All cancelled credits returned for phase {self._config.phase}"
-                    )
-                except TimeoutError:
-                    self.error(
-                        f"Timeout waiting {drain_timeout}s for cancelled credits to return. "
-                        f"Some credits may be stuck. Forcing phase completion."
-                    )
-                    # Release slots for sessions/requests that will never return.
-                    self._release_stuck_slots()
-
-                    if not self._lifecycle.is_complete:
-                        self._lifecycle.mark_complete(grace_period_triggered=True)
-                        self._progress.freeze_completed_counts()
-                    self._progress.all_credits_returned_event.set()
+                await self._cancel_and_drain_credits()
         finally:
             if not self._lifecycle.is_complete:
                 self._lifecycle.mark_complete(grace_period_triggered=timed_out)
@@ -1250,6 +1208,58 @@ class PhaseRunner(TaskManagerMixin):
             await self._phase_publisher.publish_phase_complete(
                 stats, branch_stats=self._snapshot_branch_stats()
             )
+
+    async def _cancel_and_drain_credits(self) -> None:
+        """Cancel every outstanding credit and wait for the cancellations to drain.
+
+        On drain timeout, releases the stuck concurrency slots and forces phase
+        completion so a lost credit return can never hang the run.
+        """
+        stats = self._progress.create_stats(self._lifecycle)
+        self.warning(
+            f"Phase {self._config.phase} timed out, cancelling all "
+            f"credits. Stats: sent={stats.requests_sent}, "
+            f"completed={stats.requests_completed}, "
+            f"cancelled={stats.requests_cancelled}, "
+            f"in_flight={stats.in_flight_requests}"
+        )
+        await self._credit_router.cancel_all_credits()
+        stats = self._progress.create_stats(self._lifecycle)
+        need = (
+            stats.final_requests_sent
+            - stats.requests_completed
+            - stats.requests_cancelled
+        )
+        self.info(
+            f"Waiting for all cancelled credits to be returned for "
+            f"phase {self._config.phase}. Need {need} more credits."
+        )
+        if need <= 0:
+            # Forced-completion path: DAG children are being cancelled too, so
+            # don't defer on pending branch work here.
+            self.info(
+                f"All credits already returned after cancel for phase "
+                f"{self._config.phase}. Skipping drain wait."
+            )
+            self._progress.all_credits_returned_event.set()
+
+        drain_timeout = Environment.TIMING.CANCEL_DRAIN_TIMEOUT
+        try:
+            await asyncio.wait_for(
+                self._progress.all_credits_returned_event.wait(),
+                timeout=drain_timeout,
+            )
+            self.info(f"All cancelled credits returned for phase {self._config.phase}")
+        except TimeoutError:
+            self.error(
+                f"Timeout waiting {drain_timeout}s for cancelled credits to return. "
+                f"Some credits may be stuck. Forcing phase completion."
+            )
+            self._release_stuck_slots()
+            if not self._lifecycle.is_complete:
+                self._lifecycle.mark_complete(grace_period_triggered=True)
+                self._progress.freeze_completed_counts()
+            self._progress.all_credits_returned_event.set()
 
     def _release_stuck_slots(self) -> None:
         """Release concurrency slots for credits that will never return."""

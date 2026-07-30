@@ -123,7 +123,7 @@ node ids. Rescheduling an already completed node is treated as a cycle bug.
 A node firing path is:
 
 1. Wait for declared `ChannelRequirement` values.
-2. Capture the channel store sequence and compute a causal input snapshot.
+2. Capture the satisfying write set per declared channel.
 3. Apply static and node-level timing gates. When the gate clears, stamp the
    node's dispatch wall and schedule any start-anchored successors — they are
    paced off this dispatch, not off the node's completion.
@@ -132,9 +132,10 @@ A node firing path is:
 6. Mark all declared output producers done.
 7. Schedule static successors.
 
-An `LlmNode` receives a causal global snapshot at the gate sequence
-(`snapshot_at_seq`), so its prompt resolution sees every channel — including ones
-it did not declare in `inputs` — as of the captured sequence.
+A node receives only the channels it declared in `inputs`, reduced over the
+capture set that satisfied its gate. `LlmNode` prompts are resolved worker-side
+from the segment pool, so its dispatch body does not read the input view at all;
+its `inputs` requirements act purely as a completion gate.
 
 ## Channel and producer semantics
 
@@ -347,8 +348,8 @@ window, is not `seamless`, and has an infinite grace period (warmup must fully
 drain before profiling starts; a warmup failure aborts the run).
 
 `rewrite_for_warmup` (`timing/strategies/graph_ir_replay.py`) turns the parsed
-graph into the priming graph: for every chain that straddles t* (it has both a
-pre-t* and an at/after-t* node), the LAST pre-t* node survives as a boundary
+graph into the priming graph: for every chain that straddles `t*` (it has both a
+pre-`t*` and an at/after-`t*` node), the LAST pre-`t*` node survives as a boundary
 node. The result is FLAT — surviving nodes get `inputs=[]` and
 `min_start_delay_us=None`, and each gets a single `StaticEdge` from
 `START_NODE_ID`, so exactly one priming credit per chain is live at t*. With

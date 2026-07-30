@@ -816,6 +816,13 @@ class MetricFlags(Flag):
     early), so metrics that assume ``max_tokens`` is a target — notably the
     OSL-mismatch family — are meaningless there and only produce noise."""
 
+    PARSE_ON_ERROR = 1 << 20
+    """Metrics that intentionally parse both valid and error records.
+
+    Unlike ``ERROR_ONLY``, these metrics remain applicable to valid records and
+    are additionally routed through the error-record parse path. They must be
+    safe to evaluate without a successful response."""
+
     def has_flags(self, flags: "MetricFlags") -> bool:
         """Return True if the metric has ALL of the given flag(s) (regardless of other flags)."""
         # Bitwise AND will return the input flags only if all of the given flags are present.

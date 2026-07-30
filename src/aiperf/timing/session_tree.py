@@ -43,9 +43,14 @@ from __future__ import annotations
 
 from collections.abc import Callable
 from dataclasses import dataclass
+from typing import TYPE_CHECKING
 
 from aiperf.common.aiperf_logger import AIPerfLogger
+from aiperf.common.environment import Environment
 from aiperf.common.phase import PhaseRuntimeKey
+
+if TYPE_CHECKING:
+    from aiperf.timing.concurrency import ConcurrencyManager
 
 _logger = AIPerfLogger(__name__)
 
@@ -78,7 +83,7 @@ class SessionTreeRegistry:
     mutations are atomic without locking.
     """
 
-    def __init__(self, concurrency_manager=None) -> None:
+    def __init__(self, concurrency_manager: ConcurrencyManager | None = None) -> None:
         """Args:
         concurrency_manager: provides ``release_session_slot(phase)`` -- the
             same semaphore the issuer acquires from. ``None`` puts the registry
@@ -105,6 +110,12 @@ class SessionTreeRegistry:
         # would buffer into a retired root that nothing drains, and is_tree_final
         # could never answer True for them. register_descendants consults it to
         # RESURRECT the tree root-terminal instead. Cleared at teardown.
+        #
+        # Bounded FIFO (dicts are insertion-ordered): unbounded, this retains one
+        # entry per retired tree for the whole PROFILING phase -- hundreds of MB
+        # on a long high-throughput durability ramp. The late final-turn SPAWN it
+        # exists to catch lands within a handful of retirements, so any real
+        # window is orders of magnitude below the cap.
         self._retired_roots: dict[str, PhaseRuntimeKey] = {}
         # Peak simultaneously-open trees == peak session-slot occupancy. The
         # whole point of per-tree accounting is that this never exceeds the
@@ -309,6 +320,9 @@ class SessionTreeRegistry:
         # Remember the retired root (with its phase) so a late final-turn SPAWN
         # can RESURRECT it instead of silently buffering. See register_descendants.
         self._retired_roots[root_corr] = state.phase
+        max_window = Environment.AGENTX.RECYCLE_GUARD_MAX_WINDOW
+        while len(self._retired_roots) > max_window:
+            self._retired_roots.pop(next(iter(self._retired_roots)))
         if self._concurrency_manager is None:
             return True
         self._concurrency_manager.release_session_slot(state.phase)

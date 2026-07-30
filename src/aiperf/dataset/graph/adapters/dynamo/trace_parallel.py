@@ -386,9 +386,18 @@ def _scan_grouping(
             f"mixed replay trace_block_size values are not supported: "
             f"{sorted(block_sizes)}"
         )
+    # The serial reader validates ``trace_block_size`` as ``ge=1``, so a recorded
+    # zero must hard-fail here too: silently substituting the default would make
+    # the same malformed corpus mis-benchmark on the fused path and abort on the
+    # serial one, purely on which side of the parallel threshold it landed.
+    if 0 in block_sizes:
+        raise DynamoTraceAdapterError(
+            "replay trace_block_size 0 is corrupt: the serial reader rejects it "
+            "(ge=1) and the fused path must not substitute a default"
+        )
     merged.session_weight = dict(session_weight)
     merged.session_peak = dict(session_peak)
-    merged.block_size = next(iter(block_sizes), 0) or DEFAULT_VIRTUAL_BLOCK_SIZE
+    merged.block_size = next(iter(block_sizes), DEFAULT_VIRTUAL_BLOCK_SIZE)
     return merged
 
 
@@ -397,6 +406,78 @@ def _scan_grouping(
 
 _SHUFFLE_QUEUE_MAXSIZE = 8192
 _SHUFFLE_SENTINEL = object()
+
+
+def _shuffle_consume(
+    line_queue: queue.Queue[Any],
+    tmpdir: Path,
+    files: dict[int, Path],
+    *,
+    stop: threading.Event,
+    consumer_error: list[BaseException],
+) -> None:
+    """Sole writer thread: own every per-batch gzip writer and append routed lines.
+
+    Lifted out of :func:`_shuffle_to_batch_files` (closure branches count toward
+    the enclosing function's complexity). Records the first failure into
+    ``consumer_error`` and always sets ``stop`` on exit so producers unwind
+    instead of blocking forever in ``put()``.
+    """
+    writers: dict[int, IO[bytes]] = {}
+    try:
+        while True:
+            item = line_queue.get()
+            if item is _SHUFFLE_SENTINEL:
+                return
+            batch, data = item
+            writer = writers.get(batch)
+            if writer is None:
+                fpath = tmpdir / f"batch_{batch:05d}.jsonl.gz"
+                # Long-lived per-batch writer, closed in the finally below;
+                # a per-line context manager would reopen (and re-header)
+                # the gzip stream on every record.
+                writer = gzip.open(fpath, "wb", compresslevel=1)  # noqa: SIM115
+                writers[batch] = writer
+                files[batch] = fpath
+            writer.write(data)
+    except BaseException as exc:  # noqa: BLE001 - re-raised in the parent
+        consumer_error.append(exc)
+    finally:
+        stop.set()
+        for writer in writers.values():
+            writer.close()
+
+
+def _shuffle_produce(
+    segment: Path,
+    line_queue: queue.Queue[Any],
+    session_to_batch: dict[str, int],
+    stop: threading.Event,
+) -> None:
+    """Decompress one segment and route each record line to its batch queue.
+
+    Lifted out of :func:`_shuffle_to_batch_files` for the same reason as
+    :func:`_shuffle_consume`. Returns early once ``stop`` is set (dead consumer).
+    """
+    with _open_raw(segment) as handle:
+        for line in handle:
+            cut = line.find(_HASHES_KEY)
+            end = len(line) if cut < 0 else cut
+            match = _SESSION_RE.search(line, 0, end)
+            if match is None:
+                continue
+            batch = session_to_batch.get(match.group(1).decode())
+            if batch is None:
+                continue
+            payload = (batch, line if line.endswith(b"\n") else line + b"\n")
+            while not stop.is_set():
+                try:
+                    line_queue.put(payload, timeout=0.1)
+                    break
+                except queue.Full:
+                    continue
+            else:
+                return
 
 
 def _shuffle_to_batch_files(
@@ -425,51 +506,54 @@ def _shuffle_to_batch_files(
     segments = discover_segments(Path(path))
     line_queue: queue.Queue[Any] = queue.Queue(maxsize=_SHUFFLE_QUEUE_MAXSIZE)
     files: dict[int, Path] = {}
+    # A consumer that dies (ENOSPC, write error) stops draining the bounded
+    # queue, which would block every producer in put() forever. Signal the
+    # producers to unwind and re-raise the cause in the parent.
+    stop = threading.Event()
+    consumer_error: list[BaseException] = []
 
-    def _consume() -> None:
-        writers: dict[int, IO[bytes]] = {}
-        try:
-            while True:
-                item = line_queue.get()
-                if item is _SHUFFLE_SENTINEL:
-                    return
-                batch, data = item
-                writer = writers.get(batch)
-                if writer is None:
-                    fpath = tmpdir / f"batch_{batch:05d}.jsonl.gz"
-                    # Long-lived per-batch writer, closed in the finally below;
-                    # a per-line context manager would reopen (and re-header)
-                    # the gzip stream on every record.
-                    writer = gzip.open(fpath, "wb", compresslevel=1)  # noqa: SIM115
-                    writers[batch] = writer
-                    files[batch] = fpath
-                writer.write(data)
-        finally:
-            for writer in writers.values():
-                writer.close()
-
-    def _produce(segment: Path) -> None:
-        with _open_raw(segment) as handle:
-            for line in handle:
-                cut = line.find(_HASHES_KEY)
-                end = len(line) if cut < 0 else cut
-                match = _SESSION_RE.search(line, 0, end)
-                if match is None:
-                    continue
-                batch = session_to_batch.get(match.group(1).decode())
-                if batch is None:
-                    continue
-                line_queue.put((batch, line if line.endswith(b"\n") else line + b"\n"))
-
-    consumer = threading.Thread(target=_consume)
+    consumer = threading.Thread(
+        target=_shuffle_consume,
+        args=(line_queue, tmpdir, files),
+        kwargs={"stop": stop, "consumer_error": consumer_error},
+    )
     consumer.start()
+    # A producer raising would otherwise propagate straight out past the
+    # ``finally``, masking the consumer error that CAUSED it (producers unwind
+    # on ``stop``, so the consumer's ENOSPC is the real cause). Hold it and let
+    # the consumer error win below.
+    producer_error: BaseException | None = None
     try:
         workers = max(1, min(threads, len(segments)))
         with ThreadPoolExecutor(max_workers=workers) as pool:
-            list(pool.map(_produce, segments))
+            list(
+                pool.map(
+                    lambda segment: _shuffle_produce(
+                        segment, line_queue, session_to_batch, stop
+                    ),
+                    segments,
+                )
+            )
+    except BaseException as exc:  # noqa: BLE001 - re-raised below
+        producer_error = exc
     finally:
-        line_queue.put(_SHUFFLE_SENTINEL)
+        # A plain blocking put here can hang forever: if the consumer died AFTER
+        # producers saturated the bounded queue, nothing drains it and no one
+        # will ever signal ``not_full``. Once ``stop`` is set the consumer has
+        # already exited, so the sentinel is pointless -- skip it and join.
+        while not stop.is_set():
+            try:
+                line_queue.put(_SHUFFLE_SENTINEL, timeout=0.1)
+                break
+            except queue.Full:
+                continue
         consumer.join()
+    # Consumer error wins: a producer that unwound on ``stop`` is downstream of
+    # it. Chain the producer error so neither is lost.
+    if consumer_error:
+        raise consumer_error[0] from producer_error
+    if producer_error is not None:
+        raise producer_error
     return [files[batch] for batch in sorted(files)]
 
 

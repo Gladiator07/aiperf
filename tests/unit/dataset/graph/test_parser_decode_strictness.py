@@ -126,11 +126,11 @@ graph:
     a:
       prompt: [{role: user, content: q}]
       output: a_out
-      streming: false
+      streamz: false
 traces:
   - id: t1
 """,
-                "streming",
+                "streamz",
                 id="node_field_typo",
             ),
             param(

@@ -595,7 +595,9 @@ class CLIConfig(BaseConfig):
             "when using `random_pool`, `--conversation-num` defaults to 100 if not specified; "
             "batch sizes > 1 sample each modality independently from a flat pool and do not preserve "
             "per-entry associations - use `single_turn` if paired modalities must stay together). "
-            "Requires `--input-file`. Mutually exclusive with `--public-dataset`.",
+            "Requires `--input-file`. Mutually exclusive with `--public-dataset` and "
+            "`--graph-format`. Explicitly selects the custom loader and bypasses graph "
+            "auto-detection.",
         ),
         CLIParameter(
             name=("--custom-dataset-type",),
@@ -641,8 +643,10 @@ class CLIConfig(BaseConfig):
                 "trace. Weka loaders (--custom-dataset-type weka_trace or a weka "
                 "--public-dataset) drop whole traces whose *recorded* peak exceeds "
                 "this ceiling at load time (filter-then-cap before "
-                "--num-dataset-entries). Not a DatasetManager tokenize filter; "
-                "rejected for non-Weka formats."
+                "--num-dataset-entries). Recorded graph (`dynamo_trace`) replay "
+                "also forwards this into synthesis as a peak-context filter. "
+                "Not a DatasetManager tokenize filter; rejected for explicit "
+                "non-Weka trace/pool formats."
             ),
         ),
         CLIParameter(
@@ -656,9 +660,8 @@ class CLIConfig(BaseConfig):
         Field(
             description="Select the recorded-graph format for `--input-file`, "
             "overriding graph-adapter auto-detection. Registered names: "
-            "`dynamo_trace`. Requires `--input-file`. Independent of "
-            "`--custom-dataset-type` (that selects a custom dataset loader; this "
-            "selects a graph adapter).",
+            "`dynamo_trace`. Requires `--input-file`. Mutually exclusive with "
+            "--custom-dataset-type.",
         ),
         CLIParameter(
             name=("--graph-format",),
@@ -684,12 +687,13 @@ class CLIConfig(BaseConfig):
     allow_dataset_wrap: Annotated[
         bool | None,
         Field(
-            description="Allow graph-plane dataset selection to wrap (reuse the finite "
-            "trace pool) when `--request-count` exceeds the number of eligible traces. "
+            description="Allow trace-replay dataset selection to wrap (reuse the finite "
+            "trace pool) when the requested load exceeds the number of eligible traces. "
             "`--allow-dataset-wrap` forces wrapping on; `--no-allow-dataset-wrap` forces "
             "it off. Unset (the default, None) defers to a derived default computed at "
-            "resolution time and surfaced on `run.resolved.allow_dataset_wrap`. Applies "
-            "to graph-adapter workloads; ignored by synthetic/public datasets.",
+            "resolution time and surfaced on `run.resolved.allow_dataset_wrap`. Consumed "
+            "by both the graph-IR replay strategy and the agentic-replay trajectory "
+            "source; ignored by synthetic/public datasets.",
         ),
         CLIParameter(
             name=("--allow-dataset-wrap",),
@@ -1937,6 +1941,7 @@ class CLIConfig(BaseConfig):
         Field(
             default=None,
             ge=0.0,
+            allow_inf_nan=False,
             description="Per-trace idle-gap cap (seconds) for recorded graph "
             "(`dynamo_trace`) replay. Recorded inter-request idle gaps longer "
             "than this are compressed to the cap so a recorded multi-hour gap does not park "

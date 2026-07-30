@@ -1452,6 +1452,9 @@ class Worker(BaseComponentService, ProcessHealthMixin):
             # Store absent/corrupt: error already set on the context. Do NOT
             # send a garbage request; the run surfaces the fatal config error.
             await self._send_graph_error_record(credit_context, x_request_id)
+            # Mark the emission so the lockstep guard in
+            # ``_on_credit_drop_message_task`` does not append a second record.
+            credit_context.record_emitted = True
             return
         # ``credit.trace_id`` is the per-recycle INSTANCE id (e.g. ``t-1#0``):
         # it rotates the cache-bust marker per recycle pass. The unified store
@@ -1694,12 +1697,12 @@ class Worker(BaseComponentService, ProcessHealthMixin):
                     text=content if isinstance(content, str) else "",
                     message_json=orjson.dumps(message).decode(),
                 )
+            text = "".join(
+                content for t in turn.texts or [] for content in (t.contents or [])
+            )
         except Exception as e:
             credit_context.error = f"aiperf.graph.capture_failed: {e!r}"
             return GraphPoolSentinel.FAILED
-        text = "".join(
-            content for t in turn.texts or [] for content in (t.contents or [])
-        )
         if not text:
             return GraphPoolSentinel.EMPTY
         return GraphCapturedReply(text=text)

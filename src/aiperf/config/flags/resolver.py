@@ -110,6 +110,7 @@ def resolve_config(
     yaml_dict = normalize_server_metrics_base_for_override(yaml_dict, overrides)
     merged = deep_merge(yaml_dict, overrides) if overrides else yaml_dict
     _apply_dataset_filter_overrides(merged, cli_config)
+    _apply_dataset_shaped_overrides(merged, cli_config)
     _apply_phase_loadgen_overrides(merged, cli_config)
     promote_benchmark_magic_lists(
         merged,
@@ -401,6 +402,62 @@ def _apply_dataset_filter_overrides(merged: dict[str, Any], cli: CLIConfig) -> N
         raise ValueError("--dataset-filter requires a public dataset")
     filters = dataset.setdefault("filters", {})
     filters.update(_parse_dataset_filters(cli.dataset_filters))
+
+
+def _first_dataset_dict(merged: dict[str, Any]) -> dict[str, Any] | None:
+    """Resolve the single dataset dict from either YAML shape, or None."""
+    benchmark = merged.get("benchmark")
+    if not isinstance(benchmark, dict):
+        return None
+    dataset = benchmark.get("dataset")
+    if isinstance(dataset, dict):
+        return dataset
+    datasets = benchmark.get("datasets")
+    if isinstance(datasets, list) and datasets and isinstance(datasets[0], dict):
+        return datasets[0]
+    return None
+
+
+# Dataset-shaped CLI flags that need a post-merge overlay on the YAML path.
+# ``build_cli_overrides`` never calls ``build_dataset``, so these members of
+# ``INPUT_FIELDS`` would otherwise be silently dropped under ``-f config.yaml``
+# even though the CLI help promises CLI-over-YAML precedence. Each entry is
+# (cli_attr, dataset_key); the synthesis map lands in the nested sub-dict.
+_DATASET_TOP_LEVEL_OVERRIDES: tuple[tuple[str, str], ...] = (
+    ("graph_format", "graph_format"),
+)
+_DATASET_SYNTHESIS_OVERRIDES: tuple[tuple[str, str], ...] = (
+    ("synthesis_idle_gap_cap", "idle_gap_cap_seconds"),
+)
+
+
+def _apply_dataset_shaped_overrides(merged: dict[str, Any], cli: CLIConfig) -> None:
+    """Overlay dataset-shaped CLI flags the YAML path would otherwise drop."""
+    set_fields = cli.model_fields_set
+    top = [
+        (key, getattr(cli, attr))
+        for attr, key in _DATASET_TOP_LEVEL_OVERRIDES
+        if attr in set_fields
+    ]
+    synth = [
+        (key, getattr(cli, attr))
+        for attr, key in _DATASET_SYNTHESIS_OVERRIDES
+        if attr in set_fields
+    ]
+    if not top and not synth:
+        return
+
+    dataset = _first_dataset_dict(merged)
+    if dataset is None:
+        return
+
+    for key, value in top:
+        dataset[key] = value
+    if synth:
+        synthesis = dataset.setdefault("synthesis", {})
+        if isinstance(synthesis, dict):
+            for key, value in synth:
+                synthesis[key] = value
 
 
 # CLI loadgen flag -> phase field. Each entry is (loadgen_attr, phase_key).

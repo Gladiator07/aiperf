@@ -1,12 +1,12 @@
 # SPDX-FileCopyrightText: Copyright (c) 2025-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-"""Visible aggregate counter of requests that streamed on the wire.
+"""Visible aggregate counter of requests sent in effective streaming mode.
 
-This is the user-facing streaming denominator, displayed beside Request Count. It
-mirrors ``RequestCountMetric`` but counts only records whose underlying request
-streamed (``RequestRecord.streamed``); non-streamed records raise
-``NoMetricValue`` and contribute nothing. The hidden per-record gate that streaming
-metrics depend on is the companion ``StreamedRequestMetric`` predicate.
+This is the user-facing streaming-mode denominator, displayed beside Request
+Count. It mirrors ``RequestCountMetric`` but counts every record whose request
+has ``RequestRecord.streamed=True``, including a request that subsequently
+fails; non-streamed records raise ``NoMetricValue``. The hidden per-record gate
+is the companion ``StreamedRequestMetric`` predicate.
 """
 
 from aiperf.common.constants import STREAMED_REQUEST_COUNT_TAG
@@ -18,7 +18,7 @@ from aiperf.metrics.metric_dicts import MetricRecordDict
 
 
 class StreamedRequestCountMetric(BaseAggregateCounterMetric[int]):
-    """Counts requests that actually streamed on the wire.
+    """Counts requests sent in effective streaming mode.
 
     Formula:
         ```
@@ -32,7 +32,11 @@ class StreamedRequestCountMetric(BaseAggregateCounterMetric[int]):
     short_header_hide_unit = True
     unit = GenericMetricUnit.REQUESTS
     display_order = 1101
-    flags = MetricFlags.STREAMING_TOKENS_ONLY | MetricFlags.NO_INDIVIDUAL_RECORDS
+    flags = (
+        MetricFlags.STREAMING_TOKENS_ONLY
+        | MetricFlags.NO_INDIVIDUAL_RECORDS
+        | MetricFlags.PARSE_ON_ERROR
+    )
     required_metrics = None
 
     def _parse_record(
@@ -40,10 +44,10 @@ class StreamedRequestCountMetric(BaseAggregateCounterMetric[int]):
         record: ParsedResponseRecord,
         record_metrics: MetricRecordDict,
     ) -> int:
-        """Return 1 iff the underlying request streamed; else raise to skip it.
+        """Return 1 iff the request was sent in effective streaming mode.
 
         Raises:
-            NoMetricValue: If the request did not stream on the wire.
+            NoMetricValue: If the request did not use streaming mode.
         """
         if not record.request.streamed:
             raise NoMetricValue("request did not stream")

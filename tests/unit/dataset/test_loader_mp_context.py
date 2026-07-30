@@ -66,6 +66,7 @@ def _force_preload_miss(monkeypatch: pytest.MonkeyPatch) -> None:
 def clean_loader_env(monkeypatch: pytest.MonkeyPatch) -> pytest.MonkeyPatch:
     """Fresh context cache + no preload env vars, spawn context (no forkserver)."""
     monkeypatch.setattr(mp_context, "_loader_ctx", None)
+    monkeypatch.setattr(mp_context, "_loader_ctx_key", None)
     monkeypatch.setattr(mp_context, "IS_LINUX", False)
     for var in _ENV_VARS:
         monkeypatch.delenv(var, raising=False)
@@ -77,6 +78,7 @@ def test_get_loader_mp_context_uses_is_linux_constant(
 ) -> None:
     """With ``IS_LINUX`` False the loader context must be a spawn context with no forkserver helper -- a ``platform.system()`` branch would not be patchable and violates the constants contract."""
     monkeypatch.setattr(mp_context, "_loader_ctx", None)
+    monkeypatch.setattr(mp_context, "_loader_ctx_key", None)
     monkeypatch.setattr(mp_context, "IS_LINUX", False)
 
     ctx = mp_context.get_loader_mp_context()
@@ -133,6 +135,7 @@ def test_get_loader_mp_context_second_call_skips_forkserver_start(
     """The cached context must not re-enter the stdio dup2 swap: the builder pre-starts the forkserver at a known-quiet point precisely so the pool's later call from inside the offloaded build is a no-op instead of racing live event-loop logging."""
     starts: list[None] = []
     monkeypatch.setattr(mp_context, "_loader_ctx", None)
+    monkeypatch.setattr(mp_context, "_loader_ctx_key", None)
     monkeypatch.setattr(mp_context, "IS_LINUX", True)
     monkeypatch.setattr(
         mp_context, "_eagerly_start_forkserver", lambda: starts.append(None)
@@ -233,3 +236,45 @@ def test_preload_and_fallback_resolve_the_same_tokenizer(
     assert preload_call["trust_remote_code"] is True
     assert preload_call["revision"] == "pinned-rev"
     assert preload_call["resolve_alias"] is True
+
+
+@pytest.mark.parametrize(
+    "module_name",
+    [
+        param("aiperf.dataset.loader.parallel_convert", id="synthetic"),
+        param("aiperf.dataset.loader.weka_parallel_convert", id="weka"),
+    ],
+)  # fmt: skip
+def test_convert_worker_fallback_resolves_aliases_like_the_preload(
+    module_name: str,
+) -> None:
+    """Every worker-init preload-miss fallback must load with ``resolve_alias=True``.
+
+    These pool workers are the third role in the same triangle as
+    ``test_preload_and_fallback_resolve_the_same_tokenizer``: on a preload hit
+    they get the alias-resolved tokenizer from the forkserver heap, so a
+    ``resolve_alias=False`` fallback would tokenize the corpus with a DIFFERENT
+    tokenizer depending only on whether the preload fired.
+    """
+    import ast
+    import importlib
+    import inspect
+
+    module = importlib.import_module(module_name)
+    tree = ast.parse(inspect.getsource(module))
+    found = 0
+    for node in ast.walk(tree):
+        if not isinstance(node, ast.Call):
+            continue
+        func = node.func
+        if not (isinstance(func, ast.Attribute) and func.attr == "from_pretrained"):
+            continue
+        kwargs = {kw.arg: kw.value for kw in node.keywords}
+        assert "resolve_alias" in kwargs, f"{module_name}: fallback omits resolve_alias"
+        assert isinstance(kwargs["resolve_alias"], ast.Constant)
+        assert kwargs["resolve_alias"].value is True, (
+            f"{module_name}: worker fallback uses resolve_alias=False, diverging "
+            "from the forkserver preload"
+        )
+        found += 1
+    assert found, f"{module_name}: no Tokenizer.from_pretrained fallback found"

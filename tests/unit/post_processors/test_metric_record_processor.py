@@ -11,6 +11,10 @@ from aiperf.common.models import ParsedResponseRecord
 from aiperf.metrics.types.error_request_count import ErrorRequestCountMetric
 from aiperf.metrics.types.request_count_metric import RequestCountMetric
 from aiperf.metrics.types.request_latency_metric import RequestLatencyMetric
+from aiperf.metrics.types.streamed_request_count_metric import (
+    StreamedRequestCountMetric,
+)
+from aiperf.metrics.types.streamed_request_metric import StreamedRequestMetric
 from aiperf.post_processors.metric_record_processor import MetricRecordProcessor
 from tests.unit.conftest import (
     DEFAULT_LAST_RESPONSE_NS,
@@ -52,7 +56,7 @@ class TestMetricRecordProcessor:
             ).parse_record
         )
 
-        assert mock_metric_registry.tags_applicable_to.call_count == 2
+        assert mock_metric_registry.tags_applicable_to.call_count == 3
         assert mock_metric_registry.create_dependency_order_for.call_count == 2
 
     @pytest.mark.asyncio
@@ -93,6 +97,55 @@ class TestMetricRecordProcessor:
 
         assert isinstance(result, MetricRecordsData)
         assert result.metrics[ErrorRequestCountMetric.tag] == 1
+
+    @pytest.mark.asyncio
+    async def test_process_streamed_error_record_includes_compatible_metrics(
+        self,
+        mock_metric_registry: Mock,
+        mock_run,
+        error_parsed_record: ParsedResponseRecord,
+    ) -> None:
+        """Streaming-mode errors contribute to the predicate and visible denominator."""
+        error_parsed_record.request.streamed = True
+        setup_mock_registry_sequences(
+            mock_metric_registry,
+            [StreamedRequestMetric, StreamedRequestCountMetric],
+            [ErrorRequestCountMetric],
+            [StreamedRequestMetric, StreamedRequestCountMetric],
+        )
+
+        processor = MetricRecordProcessor(mock_run)
+        result = await processor.process_record(
+            error_parsed_record, create_metric_metadata()
+        )
+
+        assert result.metrics == {
+            ErrorRequestCountMetric.tag: 1,
+            StreamedRequestMetric.tag: 1,
+            StreamedRequestCountMetric.tag: 1,
+        }
+
+    @pytest.mark.asyncio
+    async def test_process_non_streamed_error_skips_compatible_metrics(
+        self,
+        mock_metric_registry: Mock,
+        mock_run,
+        error_parsed_record: ParsedResponseRecord,
+    ) -> None:
+        """An error sent without streaming stays out of the streaming denominator."""
+        setup_mock_registry_sequences(
+            mock_metric_registry,
+            [StreamedRequestMetric, StreamedRequestCountMetric],
+            [ErrorRequestCountMetric],
+            [StreamedRequestMetric, StreamedRequestCountMetric],
+        )
+
+        processor = MetricRecordProcessor(mock_run)
+        result = await processor.process_record(
+            error_parsed_record, create_metric_metadata()
+        )
+
+        assert result.metrics == {ErrorRequestCountMetric.tag: 1}
 
     @pytest.mark.asyncio
     async def test_process_record_multiple_metrics(

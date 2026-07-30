@@ -80,7 +80,7 @@ def longest_common_prefix(prev_hash_ids: list[int], curr_hash_ids: list[int]) ->
 
 
 @dataclass(slots=True)
-class TurnBlockGeometry:
+class TrieTurnBlockGeometry:
     """Block-aligned geometry of one turn relative to its content parent.
 
     All four fields are WHOLE-block counts/token-counts on the block-aligned
@@ -102,7 +102,7 @@ def compute_turn_block_geometry(
     curr_hash_ids: list[int],
     curr_in_tokens: int,
     block_size: int,
-) -> TurnBlockGeometry:
+) -> TrieTurnBlockGeometry:
     """Compute the block-aligned geometry of ``curr`` relative to ``prev``.
 
     The SINGLE geometry source shared by :func:`block_role_split` and the
@@ -117,7 +117,7 @@ def compute_turn_block_geometry(
     m_full = curr_in_tokens // bs
     m_covered = min(len(curr_hash_ids), m_full)
     lcp = longest_common_prefix(prev_hash_ids, curr_hash_ids)
-    return TurnBlockGeometry(
+    return TrieTurnBlockGeometry(
         lcp=lcp,
         m_curr_covered=m_covered,
         new_blocks_count=max(0, m_covered - lcp),
@@ -761,6 +761,7 @@ def _assemble_messages_from(
     block_tags: list[tuple[str, bool]],
     start_block: int,
     seed_parent_id: str | None,
+    *,
     pool: SegmentPool,
     decode_block_tokens: Callable[[list[int]], list[int]],
     decode_tokens_to_text: Callable[[list[int]], str],
@@ -814,6 +815,7 @@ def _assemble_messages_from(
 def assemble_messages(
     hash_ids: list[int],
     block_tags: list[tuple[str, bool]],
+    *,
     pool: SegmentPool,
     decode_block_tokens: Callable[[list[int]], list[int]],
     decode_tokens_to_text: Callable[[list[int]], str],
@@ -842,7 +844,13 @@ def assemble_messages(
     differential oracle.
     """
     fresh_ids, token_count, _ends, _counts = _assemble_messages_from(
-        hash_ids, block_tags, 0, None, pool, decode_block_tokens, decode_tokens_to_text
+        hash_ids,
+        block_tags,
+        0,
+        None,
+        pool=pool,
+        decode_block_tokens=decode_block_tokens,
+        decode_tokens_to_text=decode_tokens_to_text,
     )
     return fresh_ids, token_count
 
@@ -1012,8 +1020,8 @@ def build_trie_ir(
                     # The resume block must OPEN a message: it is a parent message
                     # boundary copied verbatim into this child's frozen tags, so a
                     # False here means the grouping drifted in this frozen file.
-                    if start_block < covered:
-                        assert node_tags[start_block][1], (
+                    if start_block < covered and not node_tags[start_block][1]:
+                        raise ValueError(
                             f"node {node.node_id}: reuse resume block "
                             f"{start_block} does not start a message (grouping drift)"
                         )
@@ -1022,9 +1030,9 @@ def build_trie_ir(
                 node_tags,
                 start_block,
                 seed_parent_id,
-                pool,
-                callbacks.decode_block_tokens,
-                callbacks.decode_tokens_to_text,
+                pool=pool,
+                decode_block_tokens=callbacks.decode_block_tokens,
+                decode_tokens_to_text=callbacks.decode_tokens_to_text,
             )
             prompt_path = splice + fresh_ids
             # Gate on the ACTUAL assembled token count (reused + fresh) so decode
@@ -1130,7 +1138,7 @@ __all__ = [
     "TrieNode",
     "TrieNodeBuild",
     "TrieRequest",
-    "TurnBlockGeometry",
+    "TrieTurnBlockGeometry",
     "add_message_chain",
     "apply_idle_gap_warp",
     "assemble_messages",

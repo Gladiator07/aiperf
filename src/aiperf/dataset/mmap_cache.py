@@ -704,6 +704,22 @@ def _public_dataset_source_from_run(run: BenchmarkRun) -> dict[str, object] | No
     return source
 
 
+def _graph_format_from_run(run: BenchmarkRun) -> str | None:
+    """Resolved graph adapter format for ``run``, or None for a non-graph run.
+
+    Detection failures degrade to None (same as every other
+    ``resolve_graph_workload`` consumer): a key that omits graph-ness is the
+    pre-existing behavior, never worse than it.
+    """
+    from aiperf.dataset.graph.workload_detect import resolve_graph_workload
+
+    try:
+        ref = resolve_graph_workload(run)
+    except Exception:
+        return None
+    return ref.format if ref is not None else None
+
+
 def _settings_payload_from_run(run: BenchmarkRun) -> dict[str, object]:
     """Stable dict of input/prompt settings that affect mmap layout.
 
@@ -714,6 +730,13 @@ def _settings_payload_from_run(run: BenchmarkRun) -> dict[str, object]:
     cfg = run.cfg
     dataset = cfg.get_default_dataset()
     model_names = cfg.get_model_names()
+
+    # Graph-ness in the KEY, not just in the caller's gate. A graph run stores no
+    # mmap, so it can only ever HIT a non-graph run's entry -- restoring a
+    # conversation mmap and returning before the graph store is ever built. The
+    # DatasetManager gate skips graph runs outright; keying on the resolved
+    # adapter format makes the collision impossible rather than merely unreached.
+    graph_format = _graph_format_from_run(run)
 
     prompts = getattr(dataset, "prompts", None)
     prompt_dump: dict[str, object] = {}
@@ -836,6 +859,7 @@ def _settings_payload_from_run(run: BenchmarkRun) -> dict[str, object]:
         # *_multiplier transforms, all of which rewrite the decoded trace bytes.
         "synthesis": synthesis_dump,
         "max_context_length": getattr(dataset, "max_context_length", None),
+        "graph_format": graph_format,
     }
 
 

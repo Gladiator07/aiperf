@@ -8,6 +8,7 @@ from collections.abc import Iterator
 from pathlib import Path
 from typing import Any
 
+import msgspec.structs
 import pytest
 
 from aiperf.common.environment import Environment
@@ -196,6 +197,20 @@ def test_resolve_trace_graph_returns_only_that_trees_nodes(tmp_path: Path) -> No
         assert sessions == _TREE_SESSIONS[trace.id], (
             f"trace {trace.id!r} resolved to sessions {sessions}"
         )
+
+
+def test_dangling_graph_ref_warns_and_falls_back_to_default_graph(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    """A ``graph_ref`` absent from ``parsed.graphs`` degrades, it does not KeyError."""
+    parsed = _parse(_fixture(tmp_path))
+    trace = msgspec.structs.replace(parsed.traces[0], graph_ref="no-such-tree")
+
+    with caplog.at_level("WARNING"):
+        graph = resolve_trace_graph(parsed, trace)
+
+    assert graph is parsed.graph
+    assert "no-such-tree" in caplog.text
 
 
 def test_two_distinct_traces_resolve_to_disjoint_node_sets(tmp_path: Path) -> None:

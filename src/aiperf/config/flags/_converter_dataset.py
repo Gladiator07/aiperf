@@ -328,8 +328,12 @@ def _resolve_entries(cli: CLIConfig) -> int | None:
       3. ``cli.request_count`` (explicitly set) — fallback so a single
          ``--request-count N`` invocation produces ``N`` unique entries when
          the user did not pin the conversation count separately. Skipped for
-         file datasets: a file dataset draws its corpus from the input file;
-         ``--request-count`` only recycles that corpus and must not cap it.
+         GRAPH workloads only: a graph corpus size is fixed by the recorded
+         trace and ``--request-count`` merely recycles it, so capping ``entries``
+         there would truncate the corpus. Ordinary file datasets (``random_pool``
+         and friends) DO size their entry pool from ``--request-count`` --
+         gating on "any file dataset" silently replaced the user's count with
+         the loader's hardcoded 100.
 
     Returns None when none was explicitly set. The caller MUST omit the
     ``entries`` key from the output dict in that case so the dataset class's
@@ -349,8 +353,9 @@ def _resolve_entries(cli: CLIConfig) -> int | None:
         if isinstance(v, list):
             return max(v) if v else None
         return v
-    is_file_dataset = bool(cli.input_file) and not cli.public_dataset
-    if "request_count" in s and not is_file_dataset:
+    from aiperf.config.flags._converter_profiling import _cli_is_graph_workload
+
+    if "request_count" in s and not _cli_is_graph_workload(cli):
         v = cli.request_count
         if isinstance(v, list):
             return max(v) if v else None
@@ -885,10 +890,19 @@ def _apply_max_context_length(d: dict[str, Any], cli: CLIConfig) -> None:
     be weka, so it is allowed through -- the loader ignores the field if it does
     not implement the filter.
     """
+    from aiperf.config.flags._converter_profiling import _cli_is_graph_workload
+
     if (
         "max_context_length" not in cli.model_fields_set
         or cli.max_context_length is None
     ):
+        return
+    # Graph workloads own this flag through ``synthesis.max_context_length``
+    # (read by ``workload_detect._resolve_graph_max_context``), so the top-level
+    # weka field is neither needed nor valid there -- writing it too would
+    # double-own the value and hard-reject any graph run that also names an
+    # explicit non-weka ``--custom-dataset-type``.
+    if _cli_is_graph_workload(cli):
         return
     if _is_definitely_non_weka_dataset(d):
         raise ValueError(

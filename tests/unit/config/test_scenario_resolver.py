@@ -21,7 +21,7 @@ _SCENARIO_LOADER = "semianalysis_cc_traces_weka_with_subagents"
 _SCENARIO = "inferencex-agentx-mvp"
 
 
-def _make_graph_run(*, scenario: str | None) -> BenchmarkRun:
+def _make_graph_run(artifact_dir: Path, *, scenario: str | None) -> BenchmarkRun:
     """Graph BenchmarkRun over the scenario's public dataset loader, with the given scenario lock."""
     cfg = BenchmarkConfig(
         models=["claude-opus-4-5-20251101"],
@@ -41,12 +41,12 @@ def _make_graph_run(*, scenario: str | None) -> BenchmarkRun:
         ],
         scenario=scenario,
     )
-    return BenchmarkRun(benchmark_id="test-run", cfg=cfg, artifact_dir=Path("/tmp/x"))
+    return BenchmarkRun(benchmark_id="test-run", cfg=cfg, artifact_dir=artifact_dir)
 
 
-def test_scenario_resolver_populates_outcome_when_scenario_set() -> None:
+def test_scenario_resolver_populates_outcome_when_scenario_set(tmp_path: Path) -> None:
     """A set scenario yields a valid outcome and lands its cache-bust auto-fill on the live config."""
-    run = _make_graph_run(scenario=_SCENARIO)
+    run = _make_graph_run(tmp_path, scenario=_SCENARIO)
     ScenarioResolver().resolve(run)
     outcome = run.resolved.scenario_outcome
     assert outcome is not None
@@ -55,9 +55,9 @@ def test_scenario_resolver_populates_outcome_when_scenario_set() -> None:
     assert run.cfg.get_cache_bust_target() == CacheBustTarget.FIRST_TURN_PREFIX
 
 
-def test_scenario_resolver_noop_when_scenario_unset() -> None:
+def test_scenario_resolver_noop_when_scenario_unset(tmp_path: Path) -> None:
     """With no scenario the resolver leaves validity undecided and auto-fills nothing."""
-    run = _make_graph_run(scenario=None)
+    run = _make_graph_run(tmp_path, scenario=None)
     ScenarioResolver().resolve(run)
     assert run.resolved.scenario_outcome.submission_valid is None
     assert run.cfg.get_cache_bust_target() == CacheBustTarget.NONE
@@ -71,9 +71,11 @@ def test_scenario_resolver_runs_between_dataset_and_timing() -> None:
     assert types.index(ScenarioResolver) < types.index(TimingResolver)
 
 
-def test_scenario_resolver_autofilled_duration_visible_to_timing() -> None:
+def test_scenario_resolver_autofilled_duration_visible_to_timing(
+    tmp_path: Path,
+) -> None:
     """Because scenario resolution precedes timing, the auto-filled 1800s duration is summed into the expected total."""
-    run = _make_graph_run(scenario=_SCENARIO)
+    run = _make_graph_run(tmp_path, scenario=_SCENARIO)
     ScenarioResolver().resolve(run)
     TimingResolver().resolve(run)
     assert run.resolved.total_expected_duration == 1800.0

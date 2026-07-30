@@ -117,12 +117,14 @@ class SynthesisConfig(BaseConfig):
         bool | None,
         Field(
             default=None,
-            description="Whether graph-plane dataset selection may wrap (reuse the "
-            "finite trace pool) to satisfy `--request-count` (`--allow-dataset-wrap` / "
+            description="Whether trace-replay dataset selection may wrap (reuse the "
+            "finite trace pool) to satisfy the requested load (`--allow-dataset-wrap` / "
             "`--no-allow-dataset-wrap`). None (the default) means unset -- the effective "
             "value is derived downstream and surfaced on `run.resolved.allow_dataset_wrap`; "
             "an explicit True/False here is the raw user intent carried verbatim so the "
-            "resolver can distinguish unset from explicit. Ignored by non-graph datasets.",
+            "resolver can distinguish unset from explicit. Consumed by both the graph-IR "
+            "replay strategy and the agentic-replay trajectory source (via "
+            "`TimingConfig.from_run`); ignored by synthetic/public datasets.",
         ),
     ]
 

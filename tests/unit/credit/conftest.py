@@ -22,7 +22,7 @@ def router_with_worker(benchmark_run) -> StickyCreditRouter:
 
 
 # Single definition of the tree-finality scaffolding lives in the timing
-# conftest; credit tests exercise the same issuer seam and re-use it rather
+# conftest; credit tests exercise the same issuer seam and reuse it rather
 # than keeping a second copy in sync.
 from tests.unit.timing.conftest import (  # noqa: E402
     CapturingRouter,

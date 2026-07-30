@@ -31,10 +31,10 @@ class Scheduler:
     """
 
     __slots__ = (
-        "_static_succ",
+        "_entry",
         "_start_anchored_succ",
         "_static_pred_edges",
-        "_entry",
+        "_static_succ",
     )
 
     def __init__(self, graph: GraphRecord) -> None:

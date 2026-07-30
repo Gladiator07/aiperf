@@ -341,9 +341,9 @@ class FileDataset(BaseConfig):
             "timestamped trace files for replay. "
             "sagemaker_data_capture: JSONL captured by SageMaker DataCapture. "
             "random_pool: directory of reusable prompts."
-            " This selects a *custom dataset loader* (conversation-style inputs) and is "
-            "ignored for graph workloads, which are auto-detected from `path` or forced "
-            "via `graph_format`.",
+            " This explicitly selects a *custom dataset loader* (conversation-style "
+            "inputs) and bypasses graph auto-detection. Mutually exclusive with "
+            "`graph_format`.",
         ),
     ]
 
@@ -355,6 +355,7 @@ class FileDataset(BaseConfig):
             "overriding workload auto-detection. Accepts a registered graph "
             "adapter name (e.g. `dynamo_trace`). When set, the file is treated "
             "as a graph workload and parsed by the named adapter. "
+            "Mutually exclusive with an explicit custom dataset `format`. "
             "None = auto-detect.",
         ),
     ] = None
@@ -608,6 +609,17 @@ class FileDataset(BaseConfig):
     ]
 
     _use_think_time_only_explicitly_set: bool = False
+
+    @model_validator(mode="after")
+    def _validate_graph_format_exclusivity(self) -> FileDataset:
+        """Reject a graph-adapter override plus an explicit custom loader."""
+        if self.graph_format is not None and "format" in self.model_fields_set:
+            raise ValueError(
+                "graph_format (--graph-format) and format "
+                "(--custom-dataset-type) are mutually exclusive; remove one "
+                "dataset loader selection."
+            )
+        return self
 
     @model_validator(mode="after")
     def _validate_trace_delay_exclusivity(self) -> FileDataset:

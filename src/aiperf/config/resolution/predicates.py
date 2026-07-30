@@ -208,17 +208,20 @@ def requires_multi_turn(phase_type: PhaseType) -> bool:
 def is_graph_dataset(dataset: DatasetConfig) -> bool:
     """True when a dataset resolves to a graph workload.
 
-    Mirrors the dataset resolver's graph check
-    (``config.dataset.resolver.DatasetResolver._resolve_one``): an explicit
-    ``graph_format`` forces graph mode (including ``native``, which
-    auto-detection excludes), otherwise the file ``path`` is sniffed against
-    the graph-adapter registry via
+    Mirrors selector precedence: an explicit ``graph_format`` forces graph
+    mode (including ``native``, which is not a registry adapter and so is never
+    auto-detected); an explicit custom ``format`` selects the custom loader and
+    bypasses graph detection. Otherwise the file ``path`` is sniffed against the
+    graph-adapter registry via
     :func:`~aiperf.dataset.graph.workload_detect.is_graph_workload_path`
-    (which excludes ``native``/``dag_jsonl``). Non-file datasets (synthetic /
+    (``native``/``dag_jsonl`` are not registry entries, so a bare path in those
+    shapes does not auto-detect as graph). Non-file datasets (synthetic /
     public / inline) and any detection failure degrade to False.
     """
     if getattr(dataset, "graph_format", None) is not None:
         return True
+    if "format" in getattr(dataset, "model_fields_set", set()):
+        return False
     raw_path = getattr(dataset, "path", None)
     if raw_path is None:
         return False

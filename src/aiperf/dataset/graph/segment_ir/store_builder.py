@@ -513,7 +513,7 @@ __all__ = [
     "build_unified_trie_store_from_payloads",
     "build_unified_trie_store_interned",
     "graph_carries_assembly_slots",
-    "iter_trace_segment_payloads",
     "flat_trie_ordinals",
+    "iter_trace_segment_payloads",
     "trie_node_ordinals",
 ]

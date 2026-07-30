@@ -160,7 +160,8 @@ class TraceExecutor:
         When `Environment.GRAPH.EXECUTOR_WATCHDOG_TIMEOUT` is set, the
         frontier drive is bounded by that wall-clock deadline: a firing loop
         wedged on an unsatisfiable channel input (a producer-accounting bug)
-        raises `asyncio.TimeoutError` instead of hanging. Default `None`
+        raises `TimeoutError` -- naming the trace and its still-pending nodes
+        -- instead of hanging. Default `None`
         preserves the faithful, unbounded idle-gap replay bare/count/session
         runs rely on (see `GraphIRReplayStrategy` AgentX count-mode parity).
         """
@@ -180,7 +181,22 @@ class TraceExecutor:
 
         watchdog_s = Environment.GRAPH.EXECUTOR_WATCHDOG_TIMEOUT
         if watchdog_s is not None:
-            await asyncio.wait_for(self._drive_frontier(ctx), timeout=watchdog_s)
+            try:
+                await asyncio.wait_for(self._drive_frontier(ctx), timeout=watchdog_s)
+            except TimeoutError as e:
+                # A bare TimeoutError names nothing, which defeats the point of
+                # the guard: the operator enabled it precisely because a run
+                # wedged with no diagnostic. Re-raise with the trace id and the
+                # still-pending nodes so the wedge is attributable.
+                raise TimeoutError(
+                    f"graph executor watchdog fired after {watchdog_s}s on trace "
+                    f"{trace.id!r}: nodes still pending "
+                    f"{sorted(self._pending_node_ids(ctx))}. Either the firing "
+                    "loop is wedged on an unsatisfiable channel input, or the "
+                    "trace's recorded idle gaps legitimately exceed the "
+                    "watchdog -- raise or unset "
+                    "AIPERF_GRAPH_EXECUTOR_WATCHDOG_TIMEOUT if the latter."
+                ) from e
         else:
             await self._drive_frontier(ctx)
 
@@ -188,6 +204,17 @@ class TraceExecutor:
             trace_id=trace.id,
             channels=store.snapshot(),
         )
+
+    @staticmethod
+    def _pending_node_ids(ctx: _TraceContext) -> set[str]:
+        """Scheduled nodes that never cleared their input gate -- the wedge suspects.
+
+        Derived from `scheduled_node_ids - node_dispatch_wall_us`, not from
+        `tasks_by_node_id[...].done()`: by the time `wait_for` surfaces the
+        timeout it has already cancelled the TaskGroup, so every task reports
+        done. These two write-only maps survive that cancellation.
+        """
+        return ctx.scheduled_node_ids - set(ctx.node_dispatch_wall_us)
 
     async def _drive_frontier(self, ctx: _TraceContext) -> None:
         """Open the per-trace TaskGroup and drive the readiness frontier.
@@ -238,14 +265,11 @@ class TraceExecutor:
     ) -> dict[str, Any]:
         requirements = node.inputs
         capture = await ctx.store.await_inputs(requirements)
-        gate_seq = ctx.store.current_seq
         node_firable_wall_us = self._loop_wall_us()
         await self._apply_firing_delay(node_id, ctx, node_firable_wall_us)
         ctx.node_dispatch_wall_us[node_id] = self._loop_wall_us()
         for succ_id in self._scheduler.start_anchored_successors(node_id):
             self._schedule(succ_id, ctx)
-        if isinstance(node, LlmNode):
-            return ctx.store.snapshot_at_seq(gate_seq)
         return ctx.store.read(requirements, capture)
 
     # ------------------------------------------------------------------
@@ -282,7 +306,7 @@ class TraceExecutor:
 
         try:
             inputs = await self._prepare_node_inputs(node_id, node, ctx)
-            result = await self._execute(node, inputs, ctx)
+            result = await self._execute(node, node_id, inputs, ctx)
             wrote_channels = self._publish_writes(node_id, result, ctx)
             return result, wrote_channels
         except _NodeOverflowTerminate:
@@ -371,8 +395,8 @@ class TraceExecutor:
             # sentinel lets the conversation continue past the failed turn
             # rather than cascade-erroring the whole trace. The sentinel is
             # TYPE-CORRECT per channel: ``[]`` for messages-typed channels (the
-            # global ``snapshot_at_seq`` reduces EVERY channel and
-            # ``add_messages`` rejects non-list values), ``None`` for the rest
+            # channel's ``add_messages`` reducer rejects non-list values),
+            # ``None`` for the rest
             # (never read). Non-segment-store parses
             # keep the prior behavior (return empty -> downstream orphans ->
             # trace errors).
@@ -516,6 +540,11 @@ class TraceExecutor:
         dispatches = ctx.node_dispatch_wall_us
         first_tokens = ctx.node_first_token_wall_us
         for edge in self._scheduler.incoming_static_edges(node_id):
+            # Evaluated FIRST: it is independent of the predecessor's observed
+            # walls, and the first-token branch below can ``continue`` past the
+            # rest of the body.
+            if edge.min_start_delay_us is not None:
+                gate_us = max(gate_us, node_firable_wall_us + edge.min_start_delay_us)
             if edge.delay_after_predecessor_first_token_us is not None:
                 ft_us = first_tokens.get(edge.source)
                 if ft_us is not None:
@@ -532,8 +561,6 @@ class TraceExecutor:
                 finish_us = finishes.get(edge.source)
                 if finish_us is not None:
                     gate_us = max(gate_us, finish_us + edge.delay_after_predecessor_us)
-            if edge.min_start_delay_us is not None:
-                gate_us = max(gate_us, node_firable_wall_us + edge.min_start_delay_us)
             if edge.delay_after_predecessor_start_us is not None:
                 dispatch_us = dispatches.get(edge.source)
                 if dispatch_us is not None:
@@ -582,6 +609,7 @@ class TraceExecutor:
     async def _execute(
         self,
         node: Any,
+        node_id: str,
         inputs: dict[str, Any],
         ctx: _TraceContext,
     ) -> NodeExecutionResult:
@@ -591,7 +619,7 @@ class TraceExecutor:
 
     @_execute.register
     async def _execute_llm(
-        self, node: LlmNode, inputs: dict[str, Any], ctx: _TraceContext
+        self, node: LlmNode, node_id: str, inputs: dict[str, Any], ctx: _TraceContext
     ) -> NodeExecutionResult:
         raise NotImplementedError(
             "LlmNode dispatch was not loaded; ensure 'import "

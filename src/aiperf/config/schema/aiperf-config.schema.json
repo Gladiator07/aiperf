@@ -4267,7 +4267,7 @@
                 "format": {
                   "$ref": "#/$defs/DatasetFormat",
                   "default": "single_turn",
-                  "description": "Dataset file format determining parsing logic and expected file structure. single_turn: JSONL with single prompt-response exchanges. multi_turn: JSONL with conversation history. mooncake_trace / bailian_trace / baseten_trace / burst_gpt_trace: timestamped trace files for replay. sagemaker_data_capture: JSONL captured by SageMaker DataCapture. random_pool: directory of reusable prompts. This selects a *custom dataset loader* (conversation-style inputs) and is ignored for graph workloads, which are auto-detected from `path` or forced via `graph_format`."
+                  "description": "Dataset file format determining parsing logic and expected file structure. single_turn: JSONL with single prompt-response exchanges. multi_turn: JSONL with conversation history. mooncake_trace / bailian_trace / baseten_trace / burst_gpt_trace: timestamped trace files for replay. sagemaker_data_capture: JSONL captured by SageMaker DataCapture. random_pool: directory of reusable prompts. This explicitly selects a *custom dataset loader* (conversation-style inputs) and bypasses graph auto-detection. Mutually exclusive with `graph_format`."
                 },
                 "graphFormat": {
                   "anyOf": [
@@ -4279,7 +4279,7 @@
                     }
                   ],
                   "default": null,
-                  "description": "Force a graph-adapter format for this `--input-file`, overriding workload auto-detection. Accepts a registered graph adapter name (e.g. `dynamo_trace`). When set, the file is treated as a graph workload and parsed by the named adapter. None = auto-detect."
+                  "description": "Force a graph-adapter format for this `--input-file`, overriding workload auto-detection. Accepts a registered graph adapter name (e.g. `dynamo_trace`). When set, the file is treated as a graph workload and parsed by the named adapter. Mutually exclusive with an explicit custom dataset `format`. None = auto-detect."
                 },
                 "sampling": {
                   "$ref": "#/$defs/DatasetSamplingStrategy",
@@ -12999,7 +12999,7 @@
         "format": {
           "$ref": "#/$defs/DatasetFormat",
           "default": "single_turn",
-          "description": "Dataset file format determining parsing logic and expected file structure. single_turn: JSONL with single prompt-response exchanges. multi_turn: JSONL with conversation history. mooncake_trace / bailian_trace / baseten_trace / burst_gpt_trace: timestamped trace files for replay. sagemaker_data_capture: JSONL captured by SageMaker DataCapture. random_pool: directory of reusable prompts. This selects a *custom dataset loader* (conversation-style inputs) and is ignored for graph workloads, which are auto-detected from `path` or forced via `graph_format`."
+          "description": "Dataset file format determining parsing logic and expected file structure. single_turn: JSONL with single prompt-response exchanges. multi_turn: JSONL with conversation history. mooncake_trace / bailian_trace / baseten_trace / burst_gpt_trace: timestamped trace files for replay. sagemaker_data_capture: JSONL captured by SageMaker DataCapture. random_pool: directory of reusable prompts. This explicitly selects a *custom dataset loader* (conversation-style inputs) and bypasses graph auto-detection. Mutually exclusive with `graph_format`."
         },
         "graphFormat": {
           "anyOf": [
@@ -13011,7 +13011,7 @@
             }
           ],
           "default": null,
-          "description": "Force a graph-adapter format for this `--input-file`, overriding workload auto-detection. Accepts a registered graph adapter name (e.g. `dynamo_trace`). When set, the file is treated as a graph workload and parsed by the named adapter. None = auto-detect."
+          "description": "Force a graph-adapter format for this `--input-file`, overriding workload auto-detection. Accepts a registered graph adapter name (e.g. `dynamo_trace`). When set, the file is treated as a graph workload and parsed by the named adapter. Mutually exclusive with an explicit custom dataset `format`. None = auto-detect."
         },
         "sampling": {
           "$ref": "#/$defs/DatasetSamplingStrategy",
@@ -19862,7 +19862,7 @@
             }
           ],
           "default": null,
-          "description": "Whether graph-plane dataset selection may wrap (reuse the finite trace pool) to satisfy `--request-count` (`--allow-dataset-wrap` / `--no-allow-dataset-wrap`). None (the default) means unset -- the effective value is derived downstream and surfaced on `run.resolved.allow_dataset_wrap`; an explicit True/False here is the raw user intent carried verbatim so the resolver can distinguish unset from explicit. Ignored by non-graph datasets.",
+          "description": "Whether trace-replay dataset selection may wrap (reuse the finite trace pool) to satisfy the requested load (`--allow-dataset-wrap` / `--no-allow-dataset-wrap`). None (the default) means unset -- the effective value is derived downstream and surfaced on `run.resolved.allow_dataset_wrap`; an explicit True/False here is the raw user intent carried verbatim so the resolver can distinguish unset from explicit. Consumed by both the graph-IR replay strategy and the agentic-replay trajectory source (via `TimingConfig.from_run`); ignored by synthetic/public datasets.",
           "title": "Allowdatasetwrap"
         },
         "idleGapCapSeconds": {

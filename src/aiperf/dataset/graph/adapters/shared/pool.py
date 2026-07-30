@@ -19,6 +19,7 @@ from __future__ import annotations
 
 import contextlib
 import multiprocessing
+import multiprocessing.pool  # noqa: F401  -- resolves the _shutdown_pool annotation
 import os
 import signal
 import threading
@@ -35,7 +36,9 @@ from aiperf.common.utils import allow_daemon_children
 _POOL_JOIN_TIMEOUT_S = 10.0
 
 
-def _loader_pool_context(tokenizer_name: str | None):
+def _loader_pool_context(
+    tokenizer_name: str | None,
+) -> multiprocessing.context.BaseContext:
     """Return the forkserver (Linux) / spawn (macOS) mp context for the pool.
 
     The default ``fork`` start method DEADLOCKS here: the parent process has
@@ -52,7 +55,7 @@ def _loader_pool_context(tokenizer_name: str | None):
 
 
 @dataclass(slots=True)
-class _WorkerInitArgs:
+class _PoolWorkerInitArgs:
     """Static args shipped to every pool worker via ``Pool(initializer=...)``.
 
     ``shm_name``/``corpus_len`` describe the parent-built shared-memory corpus
@@ -93,7 +96,7 @@ def _install_hard_exit_on_sigterm() -> None:
         signal.signal(signal.SIGTERM, _hard_exit)
 
 
-def _init_worker(args: _WorkerInitArgs) -> None:
+def _init_worker(args: _PoolWorkerInitArgs) -> None:
     """Pool worker init: attach the shared corpus + warm the synthesizer cache.
 
     Builds (and caches) one :class:`CorpusContentSynthesizer` for the run's
@@ -130,10 +133,24 @@ def _init_worker(args: _WorkerInitArgs) -> None:
             shared_corpus=corpus,
         )
     except Exception:  # init must never crash the worker
-        _worker_corpus_shm = None
+        # Release the attached segment explicitly: dropping the only reference
+        # leaves the mmap/fd open until GC, and a synthesizer that already
+        # adopted the ndarray view would then read a released buffer.
+        if _worker_corpus_shm is not None:
+            with contextlib.suppress(Exception):
+                _worker_corpus_shm.close()
+            _worker_corpus_shm = None
+        with contextlib.suppress(Exception):
+            from aiperf.dataset.graph.adapters.shared.content import (
+                CorpusContentSynthesizer,
+            )
+
+            CorpusContentSynthesizer.reset_worker_cache()
 
 
-def _shutdown_pool(pool, *, timeout_s: float = _POOL_JOIN_TIMEOUT_S) -> None:
+def _shutdown_pool(
+    pool: multiprocessing.pool.Pool, *, timeout_s: float = _POOL_JOIN_TIMEOUT_S
+) -> None:
     """Drain a ``multiprocessing.Pool`` without the SIGTERM teardown wedge.
 
     ``with Pool(...)`` exit calls ``terminate()`` which SIGTERMs every worker;
@@ -247,7 +264,7 @@ def run_pool_streaming(
     shm, corpus_len = _build_shared_corpus(
         tokenizer_name, prompt_corpus=prompt_corpus, root_seed=root_seed
     )
-    init_args = _WorkerInitArgs(
+    init_args = _PoolWorkerInitArgs(
         tokenizer_name=tokenizer_name,
         prompt_corpus=prompt_corpus,
         root_seed=root_seed,

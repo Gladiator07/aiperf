@@ -5,7 +5,10 @@
 
 from __future__ import annotations
 
-from aiperf.common.enums import DatasetType
+import pytest
+from pydantic import ValidationError
+
+from aiperf.common.enums import DatasetFormat, DatasetType
 from aiperf.config.dataset.config import FileDataset
 
 
@@ -19,5 +22,17 @@ def test_filedataset_accepts_graph_format() -> None:
 
 def test_filedataset_graph_format_defaults_none() -> None:
     """Omitting the field leaves it None so detection can decide."""
-    ds = FileDataset(name="d", type=DatasetType.FILE, path="x.jsonl")
-    assert ds.graph_format is None
+    dataset = FileDataset(name="d", type=DatasetType.FILE, path="x.jsonl")
+    assert dataset.graph_format is None
+
+
+def test_filedataset_rejects_graph_format_and_explicit_format() -> None:
+    """Graph and custom loader selectors conflict before input inspection."""
+    with pytest.raises(ValidationError, match="mutually exclusive"):
+        FileDataset(
+            name="d",
+            type=DatasetType.FILE,
+            path="plain.jsonl",
+            format=DatasetFormat.SINGLE_TURN,
+            graph_format="dynamo_trace",
+        )

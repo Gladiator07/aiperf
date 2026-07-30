@@ -95,3 +95,23 @@ async def test_non_graph_credit_does_not_invoke_graph_observer() -> None:
         "w0", CreditReturn(credit=_non_graph_credit(), cancelled=False, error=None)
     )
     assert seen == []
+
+
+async def test_raising_observer_is_contained() -> None:
+    """A throwing observer must not abort the rest of ``on_credit_return``.
+
+    The observer fires ahead of counting, slot release, and the drain event; an
+    escaping exception would skip all three and hang the phase on its drain
+    wait. Both observers in the tests above are non-raising, so nothing else
+    exercises the containment.
+    """
+    handler = _make_handler()
+
+    def _boom(credit: Credit, err: str | None, was_cancelled: bool) -> None:
+        raise RuntimeError("observer exploded")
+
+    handler.set_graph_return_observer(_boom)
+
+    await handler.on_credit_return(
+        "w0", CreditReturn(credit=_graph_credit(), cancelled=False, error=None)
+    )

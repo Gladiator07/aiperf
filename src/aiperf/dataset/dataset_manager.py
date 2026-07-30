@@ -820,6 +820,16 @@ class DatasetManager(ReplyClientMixin, BaseComponentService):
         """
         if not mmap_cache.cache_enabled():
             return None
+        if self._graph_workload_path() is not None:
+            # The mmap cache stores CONVERSATION datasets; a graph run has no
+            # backing store, so it can never populate one and a HIT would restore
+            # a conversation mmap and return before _configure_graph_dataset ever
+            # runs, leaving workers with neither GraphSegmentClientMetadata nor a
+            # conversation fallback client. The key now carries ``graph_format``
+            # (so the collision is impossible even without this gate), but
+            # skipping outright also avoids sha256-ing a multi-GB trace corpus
+            # for an entry nothing will ever write.
+            return None
         try:
             key = mmap_cache.compute_cache_key_from_run(self.run)
         except Exception as e:

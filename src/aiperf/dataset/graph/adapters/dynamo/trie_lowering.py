@@ -15,7 +15,7 @@ record fields onto :class:`TrieRequest` and assembles the dynamo-flavored
 from __future__ import annotations
 
 import itertools
-from collections.abc import Iterable
+from collections.abc import Iterable, Iterator
 from typing import TYPE_CHECKING, Any
 
 from aiperf.common.constants import MICROS_PER_SECOND
@@ -124,6 +124,76 @@ def _resolve_block_size(chains: dict[str, _Chain]) -> int | None:
     return block_size
 
 
+def _recorded_hashes(
+    node_id: str,
+    recorded: Any,
+    *,
+    bs: int,
+    req: Any,
+    release_replay: bool,
+) -> tuple[list[int], int]:
+    """The recorded block hashes + input length for one turn, tail hash dropped."""
+    # ``list()`` (not ``[int(h) for h in ...]``): the hash objects arrive
+    # already interned to canonical ints from ``_collect_records``, so a
+    # plain copy preserves that shared identity (and drops ~H int() C-calls
+    # per parse). Value-identical -- pydantic guarantees exact ints post-
+    # validation -- and it still copies, so the release_replay / virtual_prev
+    # aliasing at the call site is unchanged.
+    hashes = list(recorded.input_sequence_hashes)
+    input_length = int(recorded.input_length)
+    _assert_block_aligned(node_id, hashes, input_length, bs)
+    # A non-block-aligned input records ONE trailing partial-tail hash. Drop it
+    # from the lowered hash list: engines cache/share FULL blocks only (a
+    # partial block is never a prefix-cache hit), its tail content is
+    # seed-sampled rather than decoded, and keeping it would skew block-tag
+    # segmentation and theoretical block totals against the same recording in
+    # other formats. ``input_length`` still carries the tail tokens for the
+    # sampled sub-block remainder.
+    if input_length < len(hashes) * bs:
+        hashes.pop()
+    if release_replay:
+        # hashes/input_length are now copied out; free the recorded replay list
+        # (mutable BaseModel) so the whole capture's hash lists are not pinned
+        # for the rest of the build.
+        req.replay = None
+    return hashes, input_length
+
+
+def _virtual_hashes(
+    input_length: int,
+    *,
+    bs: int,
+    prev: list[int],
+    virtual: Iterator[int],
+) -> list[int]:
+    """Virtual-hash fallback chain for a turn with no recorded replay."""
+    m = input_length // bs
+    if m <= len(prev):
+        return prev[:m]
+    return prev + [next(virtual) for _ in range(m - len(prev))]
+
+
+def _causal_parent(
+    sid: str,
+    k: int,
+    chain: _Chain,
+    *,
+    start_ms: int,
+    session_turns: dict[str, list[tuple[int, str]]],
+) -> str | None:
+    """The prior turn in this session, or the parent session's latest prior turn."""
+    if k > 0:
+        return f"{sid}:{k - 1}"
+    if chain.parent_session_id is None:
+        return None
+    causal: str | None = None
+    for p_start, pid in session_turns.get(chain.parent_session_id, []):
+        if p_start > start_ms:
+            break
+        causal = pid
+    return causal
+
+
 def dynamo_trie_nodes(
     chains: dict[str, _Chain],
     *,
@@ -203,54 +273,23 @@ def dynamo_trie_nodes(
 
         recorded = req.replay if req is not None else None
         if recorded is not None:
-            # ``list()`` (not ``[int(h) for h in ...]``): the hash objects arrive
-            # already interned to canonical ints from ``_collect_records``, so a
-            # plain copy preserves that shared identity (and drops ~H int() C-calls
-            # per parse). Value-identical -- pydantic guarantees exact ints post-
-            # validation -- and it still copies, so the release_replay / virtual_prev
-            # aliasing below is unchanged.
-            hashes = list(recorded.input_sequence_hashes)
-            input_length = int(recorded.input_length)
-            _assert_block_aligned(node_id, hashes, input_length, bs)
-            # A non-block-aligned input records ONE trailing partial-tail
-            # hash. Drop it from the lowered hash list: engines cache/share
-            # FULL blocks only (a partial block is never a prefix-cache hit),
-            # its tail content is seed-sampled rather than decoded, and
-            # keeping it would skew block-tag segmentation and theoretical
-            # block totals against the same recording in other formats.
-            # ``input_length`` still carries the tail tokens for the sampled
-            # sub-block remainder.
-            if input_length < len(hashes) * bs:
-                hashes.pop()
-            virtual_prev[chain.session_id] = hashes
-            if release_replay:
-                # hashes/input_length are now copied into the TrieRequest below;
-                # free the recorded replay list (mutable BaseModel) so the whole
-                # capture's hash lists are not pinned for the rest of the build.
-                req.replay = None
+            hashes, input_length = _recorded_hashes(
+                node_id, recorded, bs=bs, req=req, release_replay=release_replay
+            )
         else:
             tags.add(_VIRTUAL_HASH_FALLBACK_TAG)
             input_length = input_tokens
-            prev = virtual_prev.get(chain.session_id, [])
-            m = input_length // bs
-            hashes = (
-                prev[:m]
-                if m <= len(prev)
-                else prev + [next(virtual) for _ in range(m - len(prev))]
+            hashes = _virtual_hashes(
+                input_length,
+                bs=bs,
+                prev=virtual_prev.get(chain.session_id, []),
+                virtual=virtual,
             )
-            virtual_prev[chain.session_id] = hashes
+        virtual_prev[chain.session_id] = hashes
 
-        if k > 0:
-            causal = f"{sid}:{k - 1}"
-        elif chain.parent_session_id is not None:
-            causal = None
-            for p_start, pid in session_turns.get(chain.parent_session_id, []):
-                if p_start <= start_ms:
-                    causal = pid
-                else:
-                    break
-        else:
-            causal = None
+        causal = _causal_parent(
+            sid, k, chain, start_ms=start_ms, session_turns=session_turns
+        )
 
         node = TrieNode(
             node_id=node_id,

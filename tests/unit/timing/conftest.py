@@ -52,7 +52,7 @@ async def _async_true(*args, **kwargs) -> bool:
 class MockCreditRouter:
     sent_credits: list[Credit] = field(default_factory=list)
     auto_return: bool = False
-    ended_graph_traces: list[tuple[str, str, str]] = field(default_factory=list)
+    ended_graph_traces: list[tuple[str, str]] = field(default_factory=list)
     _return_cb: Callable[[str, CreditReturn], Awaitable[None]] | None = None
     _first_token_cb: Callable[[FirstToken], Awaitable[None]] | None = None
     _pending: list[asyncio.Task] = field(default_factory=list)
@@ -540,7 +540,7 @@ class MockCreditSender:
     def __init__(self) -> None:
         self.sent_credits: list[Credit] = []
         self.cancelled = False
-        self.ended_graph_traces: list[tuple[str, str, str]] = []
+        self.ended_graph_traces: list[tuple[str, str]] = []
         self._cb: Callable[[str, CreditReturn], Awaitable[None]] | None = None
 
     async def send_credit(self, credit: Credit) -> None:

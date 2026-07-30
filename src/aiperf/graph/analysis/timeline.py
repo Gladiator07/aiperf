@@ -164,6 +164,20 @@ def _elaborate_graph(
         frontier = _satisfied()
         cohort += 1
 
+    if pending:
+        # The frontier drained with nodes still unsatisfied: every reachable
+        # producer already fired, so their requirement counts exceed the arrivals
+        # anything can still supply. This is a fan-in deadlock, NOT a cycle -- a
+        # true A->B->A off START fires both nodes once and leaves ``pending``
+        # empty (cycles are caught by validator rule-1 and the executor's
+        # ``_schedule`` guard). ``fired_count`` cannot trip ``depth_cap`` here
+        # (each node fires at most once), so the stall has to be detected on exit.
+        raise GraphCycleError(
+            f"trace elaboration stalled with {len(pending)} node(s) whose inputs "
+            f"can never arrive ({', '.join(sorted(pending)[:5])}); "
+            "fan-in deadlock (unsatisfiable AND-join)"
+        )
+
 
 def elaborate_trace(
     parsed: ParsedGraph,

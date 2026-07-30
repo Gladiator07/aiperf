@@ -162,3 +162,20 @@ def test_lineage_finality_fields_exist_on_both_credit_and_request_info() -> None
     credit_fields = {"is_parent_final", "is_tree_final", "root_correlation_id"}
     assert credit_fields <= set(Credit.__struct_fields__)
     assert credit_fields <= set(RequestInfo.model_fields)
+
+
+def test_retired_roots_window_is_bounded(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The retired-root ledger evicts oldest-first instead of growing per session."""
+    # Unbounded, this held one entry per retired tree for the entire PROFILING
+    # phase -- hundreds of MB on a long durability ramp.
+    from aiperf.common.environment import Environment
+
+    monkeypatch.setattr(Environment.AGENTX, "RECYCLE_GUARD_MAX_WINDOW", 3)
+    registry = make_registry()
+    for i in range(10):
+        root = f"root-{i}"
+        registry.open_tree(root, phase=CreditPhase.PROFILING, root_pending=True)
+        registry.register_descendants(root, n=1)
+        registry.on_root_terminal(root)
+        registry.on_descendant_done(root)
+    assert list(registry._retired_roots) == ["root-7", "root-8", "root-9"]

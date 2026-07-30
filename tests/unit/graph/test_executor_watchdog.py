@@ -33,12 +33,18 @@ async def _run_deadlock(executor: TraceExecutor, trace: TraceRecord) -> BaseExce
 
 def _has_timeout(exc: BaseException) -> bool:
     """True when ``exc`` is (or wraps, via ExceptionGroup) a TimeoutError."""
+    return _find_timeout(exc) is not None
+
+
+def _find_timeout(exc: BaseException) -> TimeoutError | None:
+    """The first TimeoutError in ``exc`` or its (possibly nested) ExceptionGroup."""
     if isinstance(exc, TimeoutError):
-        return True
-    nested = getattr(exc, "exceptions", None)
-    if nested is not None:
-        return any(_has_timeout(sub) for sub in nested)
-    return False
+        return exc
+    for sub in getattr(exc, "exceptions", ()) or ():
+        found = _find_timeout(sub)
+        if found is not None:
+            return found
+    return None
 
 
 def _mutual_deadlock_graph() -> ParsedGraph:
@@ -75,6 +81,26 @@ async def test_watchdog_times_out_a_wedged_firing_loop(
     executor = TraceExecutor(parsed)
     exc = await _run_deadlock(executor, parsed.traces[0])
     assert _has_timeout(exc)
+
+
+@pytest.mark.asyncio
+async def test_watchdog_message_names_trace_and_pending_nodes(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The surfaced TimeoutError attributes the wedge -- trace id, pending nodes, env var."""
+    # A bare TimeoutError names nothing, which defeats the guard's purpose.
+    monkeypatch.setattr(
+        Environment.GRAPH, "EXECUTOR_WATCHDOG_TIMEOUT", 0.2, raising=False
+    )
+    parsed = _mutual_deadlock_graph()
+    executor = TraceExecutor(parsed)
+    exc = await _run_deadlock(executor, parsed.traces[0])
+    timeout = _find_timeout(exc)
+    assert timeout is not None
+    message = str(timeout)
+    assert "'t'" in message
+    assert "'A'" in message and "'B'" in message
+    assert "AIPERF_GRAPH_EXECUTOR_WATCHDOG_TIMEOUT" in message
 
 
 @pytest.mark.asyncio

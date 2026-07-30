@@ -85,6 +85,8 @@ class TestMetricFlags:
             ###
             (MetricFlags.EXPERIMENTAL, MetricFlags.EXPERIMENTAL, True),
             (MetricFlags.EXPERIMENTAL, MetricFlags.INTERNAL | MetricFlags.EXPERIMENTAL, True),
+            (MetricFlags.PARSE_ON_ERROR, MetricFlags.PARSE_ON_ERROR, True),
+            (MetricFlags.PARSE_ON_ERROR, MetricFlags.ERROR_ONLY, False),
         ],
     )  # fmt: skip
     def test_has_any_flags(self, flags, flags_to_check, expected):

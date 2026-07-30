@@ -1,11 +1,11 @@
 # SPDX-FileCopyrightText: Copyright (c) 2025-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-"""Per-record streaming predicate that gates every per-record streaming metric.
+"""Per-record predicate for requests sent in effective streaming mode.
 
 This metric's PRESENCE in a record's ``MetricRecordDict`` is the predicate: it
-parses to 1 for a request that actually streamed on the wire
-(``RequestRecord.streamed``), and raises ``NoMetricValue`` otherwise so it is
-absent from that record's dict.
+parses to 1 when ``RequestRecord.streamed`` is true, including a request that
+subsequently fails before delivering a content response, and raises
+``NoMetricValue`` otherwise so it is absent from that record's dict.
 
 Streaming metrics whose ``_parse_record`` reads response timing directly declare
 this tag in ``required_metrics`` (so the topological order computes it first) and
@@ -50,6 +50,7 @@ class StreamedRequestMetric(BaseRecordMetric[int]):
         MetricFlags.STREAMING_TOKENS_ONLY
         | MetricFlags.NO_INDIVIDUAL_RECORDS
         | MetricFlags.INTERNAL
+        | MetricFlags.PARSE_ON_ERROR
     )
     console_group = MetricConsoleGroup.NONE
     required_metrics = None

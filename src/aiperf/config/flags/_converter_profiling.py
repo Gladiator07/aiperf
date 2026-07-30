@@ -307,9 +307,9 @@ def _validate_profiling(prof: dict[str, Any], cli: CLIConfig) -> None:
 def _cli_is_graph_workload(cli: CLIConfig) -> bool:
     """True when the CLI invocation targets a graph workload.
 
-    Mirrors the dataset resolver's graph check
-    (``config.dataset.resolver.DatasetResolver._resolve_one``): an explicit
-    ``--graph-format`` forces graph mode, otherwise the ``--input-file`` path is
+    Mirrors graph selection precedence: an explicit ``--graph-format`` forces
+    graph mode, an explicit ``--custom-dataset-type`` selects the custom loader
+    and skips graph auto-detection, otherwise the ``--input-file`` path is
     sniffed against the graph-adapter registry via
     :func:`~aiperf.dataset.graph.workload_detect.is_graph_workload_path`. A graph
     corpus size is NOT knowable at CLI-conversion time, so this only decides
@@ -319,6 +319,8 @@ def _cli_is_graph_workload(cli: CLIConfig) -> bool:
     """
     if getattr(cli, "graph_format", None) is not None:
         return True
+    if getattr(cli, "custom_dataset_type", None) is not None:
+        return False
     input_file = getattr(cli, "input_file", None)
     if input_file is None:
         return False

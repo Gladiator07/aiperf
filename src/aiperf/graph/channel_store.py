@@ -347,45 +347,6 @@ class VersionedChannelStore:
             out[ch] = reducer(current, tuples) if tuples else current
         return out
 
-    @property
-    def current_seq(self) -> int:
-        """Latest committed write sequence number; 0 when only init seeds exist.
-
-        Reading this immediately after `await_inputs` returns gives a causal
-        cap for `snapshot_at_seq` that includes every write that satisfied
-        the input gate and excludes any concurrent write committed afterward.
-        """
-        return self._next_seq
-
-    def snapshot_at_seq(self, max_seq: int) -> dict[str, Any]:
-        """Reduce every channel considering only entries with `write_seq <= max_seq`.
-
-        A causally-consistent global cut: an LlmNode firing's `inputs` view
-        (built in the executor's `_prepare_node_inputs`) covers every channel
-        — including ones the node did not declare in `inputs` — as of the
-        captured sequence.
-        """
-        out: dict[str, Any] = {}
-        for ch in self._specs:
-            entries = [e for e in self._logs[ch] if e.write_seq <= max_seq]
-            if not entries:
-                # Unset channels are absent from the global snapshot dict so
-                # consumers can treat `snapshot.get(ch) is None` as unwritten;
-                # returning the `UNSET` sentinel here would smuggle a non-None
-                # placeholder into their value path.
-                continue
-            sorted_entries = sorted(
-                entries, key=lambda e: (e.write_seq, e.writer_node_id)
-            )
-            init_entries = [e for e in sorted_entries if e.write_seq == 0]
-            non_init = [e for e in sorted_entries if e.write_seq != 0]
-            current: Any = init_entries[0].value if init_entries else UNSET
-            tuples = [(e.writer_node_id, e.value) for e in non_init]
-            spec = self._specs[ch]
-            reducer = self._reducers(spec.reducer)
-            out[ch] = reducer(current, tuples) if tuples else current
-        return out
-
     # ------------------------------------------------------------------
     # producer accounting / orphan propagation
     # ------------------------------------------------------------------

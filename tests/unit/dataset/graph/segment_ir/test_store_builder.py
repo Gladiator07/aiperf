@@ -182,5 +182,5 @@ class TestContentRegionBoundsCheck:
         blob = tmp_path / "aiperf_graph_segments_b" / "content.blob"
         blob.write_bytes(blob.read_bytes()[:-4])
 
-        with pytest.raises(MemoryMapSerializationError, match="content.blob"):
+        with pytest.raises(MemoryMapSerializationError, match=r"content\.blob"):
             GraphSegmentUnifiedClient(tmp_path, "b").open()

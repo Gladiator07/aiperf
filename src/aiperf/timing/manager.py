@@ -296,6 +296,10 @@ class TimingManager(BaseComponentService):
         benchmark_id = meta.benchmark_id
 
         # The unified store is the sole store shape; absent means not reachable.
+        # Only the OPEN is guarded: a store that opens but whose keys do not
+        # decode, or whose ordinals do not match, IS a divergence -- swallowing
+        # that into "not reachable" turned every real mismatch into a silent
+        # pass, which is exactly what this check exists to catch.
         try:
             from aiperf.dataset.graph_segment_unified_store import (
                 GraphSegmentUnifiedClient,
@@ -307,21 +311,24 @@ class TimingManager(BaseComponentService):
             client = GraphSegmentUnifiedClient(
                 base_path=base_path, benchmark_id=benchmark_id
             ).open()
-            try:
-                # inner keys are "<ordinal>:<variant>" (see _encode_inner_key);
-                # sidecar_matches_index wants {(ordinal, variant): _} per trace.
-                offsets: dict[str, dict[tuple[int, str], object]] = {}
-                for trace_id, inner in client._node_offsets.items():
-                    decoded: dict[tuple[int, str], object] = {}
-                    for key, value in inner.items():
-                        ord_str, _, variant = key.partition(":")
-                        decoded[(int(ord_str), variant)] = value
-                    offsets[trace_id] = decoded
-            finally:
-                client.close()
-            return _matches(offsets)
-        except Exception:  # any failure -> treat as not reachable
+        except Exception:  # store unreachable -> accept the sidecar as-is
             return True
+
+        try:
+            # inner keys are "<ordinal>:<variant>" (see _encode_inner_key);
+            # sidecar_matches_index wants {(ordinal, variant): _} per trace.
+            offsets: dict[str, dict[tuple[int, str], object]] = {}
+            for trace_id, inner in client._node_offsets.items():
+                decoded: dict[tuple[int, str], object] = {}
+                for key, value in inner.items():
+                    ord_str, _, variant = key.partition(":")
+                    if not ord_str.isdigit():
+                        return False
+                    decoded[(int(ord_str), variant)] = value
+                offsets[trace_id] = decoded
+        finally:
+            client.close()
+        return _matches(offsets)
 
     async def _wait_for_dataset_or_failure(self) -> None:
         """Wait for either the dataset-configured or dataset-failed event.

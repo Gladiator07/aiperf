@@ -190,24 +190,28 @@ def _normalize_yaml_record(doc: Any, path: Path) -> dict[str, Any]:
 _SINGLE_DOC_KEYS = ("graph", "traces")
 
 
+def _gate_unknown_top_level_keys(doc: dict[Any, Any], path: Path) -> None:
+    """Reject unknown top-level keys, suggesting the nearest valid one."""
+    unknown = [k for k in doc if k not in _SINGLE_DOC_KEYS]
+    if not unknown:
+        return
+    import difflib
+
+    hints: list[str] = []
+    for key in unknown:
+        close = difflib.get_close_matches(str(key), _SINGLE_DOC_KEYS, n=1)
+        hints.append(f"{key!r} (did you mean {close[0]!r}?)" if close else f"{key!r}")
+    raise GraphParseError(
+        f"{path}: unknown top-level key(s) {', '.join(hints)}; a "
+        f"single-document graph workload may only contain "
+        f"{list(_SINGLE_DOC_KEYS)} (node/edge topology goes under 'graph:')"
+    )
+
+
 def _expand_single_doc(doc: Any, path: Path) -> list[dict[str, Any]]:
     if not isinstance(doc, dict):
         raise GraphParseError(f"{path}: top-level YAML must be a mapping")
-    unknown = [k for k in doc if k not in _SINGLE_DOC_KEYS]
-    if unknown:
-        import difflib
-
-        hints: list[str] = []
-        for key in unknown:
-            close = difflib.get_close_matches(str(key), _SINGLE_DOC_KEYS, n=1)
-            hints.append(
-                f"{key!r} (did you mean {close[0]!r}?)" if close else f"{key!r}"
-            )
-        raise GraphParseError(
-            f"{path}: unknown top-level key(s) {', '.join(hints)}; a "
-            f"single-document graph workload may only contain "
-            f"{list(_SINGLE_DOC_KEYS)} (node/edge topology goes under 'graph:')"
-        )
+    _gate_unknown_top_level_keys(doc, path)
     if not doc:
         raise GraphParseError(
             f"{path}: top-level mapping contains none of {list(_SINGLE_DOC_KEYS)}; "

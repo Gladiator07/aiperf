@@ -34,7 +34,10 @@ from __future__ import annotations
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
+from aiperf.common.aiperf_logger import AIPerfLogger
 from aiperf.dataset.graph.parse_context import GraphParseContext
+
+_logger = AIPerfLogger(__name__)
 
 if TYPE_CHECKING:
     from aiperf.config.resolution.plan import BenchmarkRun, GraphWorkloadRef
@@ -98,10 +101,13 @@ def validate_graph_endpoint_type(run: BenchmarkRun) -> None:
         )
 
 
-# Adapter names that never participate in auto-detection: they are reachable
-# only via an explicit ``--graph-format`` / ``parse_graph`` call. ``native`` is
-# handled outside the registry entirely (``parser.parse_native``) so it is not
-# listed here; the set stays as the hook for future explicit-only adapters.
+# Opt-out hook for registry adapters that must be reachable only via an
+# explicit ``--graph-format`` / ``parse_graph`` call. Deliberately EMPTY: every
+# adapter currently in the ``graph_adapter`` registry participates in
+# auto-detection. Formats that are not auto-detected (``native``, ``dag_jsonl``)
+# are excluded because they are not registry entries at all -- ``native`` is
+# handled outside the registry by ``parser.parse_native`` -- not because they
+# are listed here.
 _AUTODETECT_EXCLUDED: frozenset[str] = frozenset()
 
 
@@ -122,7 +128,17 @@ def _detect_graph_workload_format(path: Path) -> str | None:
     for entry, cls in plugins.iter_all(PluginType.GRAPH_ADAPTER):
         if entry.name in _AUTODETECT_EXCLUDED:
             continue
-        if cls.can_load(path):
+        # Isolate each adapter's sniff (mirrors ``parser.detect_format``): one
+        # crashing adapter must not abort detection for all the others.
+        try:
+            recognized = cls.can_load(path)
+        except Exception as e:
+            _logger.debug(
+                f"graph adapter {entry.name!r} can_load({path}) raised {e!r}; "
+                "treating as does-not-claim"
+            )
+            continue
+        if recognized:
             meta = entry.get_typed_metadata(GraphAdapterMetadata)
             matches.append((meta.detection_priority, entry.name))
     return max(matches)[1] if matches else None
@@ -141,6 +157,15 @@ def _graph_format_override(run: BenchmarkRun) -> str | None:
         return None
     fmt = getattr(dataset, "graph_format", None)
     return str(fmt) if fmt is not None else None
+
+
+def _has_explicit_custom_format(run: BenchmarkRun) -> bool:
+    """True when the default file dataset explicitly selects a custom loader."""
+    try:
+        dataset = run.cfg.get_default_dataset()
+    except (IndexError, AttributeError):
+        return False
+    return "format" in getattr(dataset, "model_fields_set", set())
 
 
 def resolve_graph_workload(run: BenchmarkRun) -> GraphWorkloadRef | None:
@@ -170,15 +195,16 @@ def resolve_graph_workload(run: BenchmarkRun) -> GraphWorkloadRef | None:
 def _derive_graph_workload(run: BenchmarkRun) -> GraphWorkloadRef | None:
     """Run override-or-autodetect once; None when the input is not a graph.
 
-    Reads the default dataset's ``path``. When ``--graph-format`` is set
-    (:func:`_graph_format_override`), the input is FORCED to be a graph
-    workload of that adapter -- including ``native``, which is read outside
-    the registry. Otherwise asks the ``graph_adapter`` registry (via
-    :func:`_detect_graph_workload_format`) whether any trace adapter
-    recognizes the file. Returns ``None`` for any non-file dataset (synthetic
-    / public / inline), a file no adapter recognizes, AND any derivation
-    failure: the swallow consumers used to wrap around detection lives HERE
-    now, so callers read the accessor's result bare.
+    Reads the default dataset's ``path``. An explicit custom dataset format
+    selects the custom-loader path and bypasses graph auto-detection. When
+    ``--graph-format`` is set (:func:`_graph_format_override`), the input is
+    forced to be a graph workload of that adapter -- including ``native``,
+    which is read outside the registry. Otherwise asks the ``graph_adapter``
+    registry (via :func:`_detect_graph_workload_format`) whether any trace
+    adapter recognizes the file. Returns ``None`` for any non-file dataset
+    (synthetic / public / inline), a file no adapter recognizes, AND any
+    derivation failure: the swallow consumers used to wrap around detection
+    lives HERE now, so callers read the accessor's result bare.
     """
     from aiperf.config.resolution.plan import GraphWorkloadRef
 
@@ -187,17 +213,24 @@ def _derive_graph_workload(run: BenchmarkRun) -> GraphWorkloadRef | None:
             dataset = run.cfg.get_default_dataset()
         except (IndexError, AttributeError):
             return None
+        fmt = _graph_format_override(run)
+        if fmt is None and _has_explicit_custom_format(run):
+            return None
         raw_path = getattr(dataset, "path", None)
         if raw_path is None:
             return None
         path = Path(raw_path)
-        fmt = _graph_format_override(run)
         if fmt is None:
             fmt = _detect_graph_workload_format(path)
         if fmt is None:
             return None
         return GraphWorkloadRef(path=path, format=fmt)
     except Exception:
+        # ``--graph-format`` is the user ASSERTING this is a graph workload:
+        # silently degrading to the linear pipeline there would be a wrong run
+        # with no diagnostic, so let the failure surface.
+        if _graph_format_override(run) is not None:
+            raise
         return None
 
 

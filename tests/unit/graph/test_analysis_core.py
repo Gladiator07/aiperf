@@ -12,12 +12,15 @@ from pytest import param
 from aiperf.dataset.graph.models import (
     ChannelRequirement,
     ChannelSpec,
+    ChannelType,
     GraphRecord,
     LlmNode,
     ParsedGraph,
+    ReducerName,
     StaticEdge,
     TraceRecord,
 )
+from aiperf.dataset.graph.validator import validate
 from aiperf.graph.analysis.snapshot import compute_snapshot
 from aiperf.graph.analysis.timeline import GraphCycleError, elaborate_trace
 
@@ -124,6 +127,68 @@ def test_elaborate_trace_depth_cap_raises_graph_cycle_error() -> None:
     )
     with pytest.raises(GraphCycleError):
         elaborate_trace(parsed, parsed.traces[0], depth_cap=1)
+
+
+def test_elaborate_trace_true_cycle_does_not_trip_the_stall_raise() -> None:
+    """A genuine back-edge off START is NOT what the stall raise detects.
+
+    Each node enters ``scheduled`` at most once, so ``A -> B -> A`` fires both
+    nodes and drains ``pending``. Cycles are rejected by validator rule-1 and the
+    executor's ``_schedule`` guard; the exit raise is a fan-in deadlock detector,
+    which is why its message says so.
+    """
+    parsed = _parsed(
+        {"A": _llm("A"), "B": _llm("B")},
+        [
+            StaticEdge(source="START", target="A"),
+            StaticEdge(source="A", target="B"),
+            StaticEdge(source="B", target="A"),
+        ],
+    )
+
+    timeline = elaborate_trace(parsed, parsed.traces[0])
+
+    assert [f.node_id for f in timeline.firings] == ["A", "B"]
+
+
+def test_elaborate_trace_stall_raise_names_the_unsatisfied_nodes() -> None:
+    """An AND-join needing more arrivals than reachable writers supply raises.
+
+    The reader wants two arrivals on ``c`` but its only ancestor writer is
+    ``w1``; the second writer ``w2`` is a DESCENDANT, so the count can never be
+    met. The real ``VersionedChannelStore`` blocks forever on this same graph, so
+    raising here is symmetric with runtime rather than a false positive. The
+    shape is validator-clean, which is what makes the static check load-bearing.
+    """
+    reader = LlmNode(
+        prompt=["@r"],
+        output="r",
+        inputs=[ChannelRequirement(channel="c", count=2)],
+    )
+    parsed = _parsed(
+        {"w1": _llm("c"), "reader": reader, "w2": _llm("c")},
+        [
+            StaticEdge(source="START", target="w1"),
+            StaticEdge(source="w1", target="reader"),
+            StaticEdge(source="reader", target="w2"),
+        ],
+        state={
+            # add_messages keeps the two writers off rule-9's overwrite error.
+            "c": ChannelSpec(
+                type=ChannelType.MESSAGES, reducer=ReducerName.ADD_MESSAGES
+            ),
+            "r": ChannelSpec(),
+        },
+    )
+    assert validate(parsed) == [], "shape must stay validator-clean to be load-bearing"
+
+    with pytest.raises(GraphCycleError) as exc_info:
+        elaborate_trace(parsed, parsed.traces[0])
+
+    msg = str(exc_info.value)
+    assert "reader" in msg
+    # A cycle diagnosis would send readers hunting a back-edge that isn't there.
+    assert "fan-in deadlock" in msg
 
 
 def test_elaborate_trace_follows_start_anchored_edges() -> None:
