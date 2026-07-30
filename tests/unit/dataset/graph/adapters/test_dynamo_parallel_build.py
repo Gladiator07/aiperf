@@ -5,6 +5,7 @@
 from __future__ import annotations
 
 import gzip
+import json
 import tempfile
 from collections.abc import Iterator
 from pathlib import Path
@@ -265,6 +266,26 @@ def test_scan_ignores_no_context_and_marker_lines(tmp_path: Path) -> None:
     scan = trace_parallel._scan_grouping(p, threads=1)
     assert scan.request_end_sessions == {"P"}
     assert scan.parent_link == {}
+
+
+def test_scan_uses_canonical_json_and_envelope_semantics(tmp_path: Path) -> None:
+    """Escapes, whitespace, envelopes, and nested decoys match the serial reader."""
+    record = _re(ts=1000, sid='child\\"é', parent='parent\\"é', hashes=[1], ilen=32)
+    decoy = {"event": {"session_id": "wrong"}}
+    path = tmp_path / "trace.jsonl"
+    with path.open("wb") as handle:
+        handle.write(
+            json.dumps({"event": record, "timestamp": 1}, indent=None).encode()
+        )
+        handle.write(b"\n")
+        handle.write(orjson.dumps(decoy))
+        handle.write(b"\n")
+        handle.write(orjson.dumps({"verification": {"session_id": "wrong"}}))
+        handle.write(b"\n")
+
+    scan = trace_parallel._scan_grouping(path, threads=2)
+    assert scan.request_end_sessions == {'child\\"é'}
+    assert scan.parent_link == {'child\\"é': 'parent\\"é'}
 
 
 def test_scan_rejects_mixed_block_size(tmp_path: Path) -> None:

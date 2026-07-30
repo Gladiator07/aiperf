@@ -15,18 +15,15 @@ Three phases, all reusing the shared pool lifecycle
 -- forkserver context, parent-built shared-memory corpus, bounded ordered
 window, graceful shutdown) with dynamo's own ``DYNAMO_GRAPH_PARALLEL_*`` tuning:
 
-1. **Grouping scan** (parent, :func:`_scan_grouping`): decompress every segment
-   ONCE and extract ONLY ``session_id`` + parent links + ``trace_block_size``
-   per line via compiled regexes bounded to the prefix BEFORE the giant
-   ``input_sequence_hashes`` array (``agent_context`` and the block size both
-   precede it in the wire order), so the hash arrays are never scanned. This
-   yields the session -> tree-root assignment (the SAME walk
+1. **Grouping scan** (parent, :func:`_scan_grouping`): decode and validate every
+   line with the serial reader's JSON, envelope, schema, and identity semantics.
+   This yields the session -> tree-root assignment (the SAME walk
    :func:`~aiperf.dataset.graph.adapters.dynamo.trace.root_of_sessions` runs for
    the serial build), the pinned block size, and a per-session byte-length build
    weight.
 
-2. **Shuffle** (parent, :func:`_shuffle_to_batch_files`): decompress every
-   segment a second time and append each raw record line VERBATIM (unparsed) to
+2. **Shuffle** (parent, :func:`_shuffle_to_batch_files`): decode and validate
+   every segment a second time, then append each raw record line VERBATIM to
    a per-batch gzip temp file, routed by the line's session id -> its batch.
    Streaming (bounded memory), skipping schema-less marker lines and records
    with no session (dropped exactly as the serial path drops no-``agent_context``
@@ -58,7 +55,6 @@ from __future__ import annotations
 import functools
 import gzip
 import os
-import re
 import shutil
 import tempfile
 from collections import defaultdict
@@ -71,8 +67,12 @@ from typing import IO, Any, TypeVar
 import msgspec
 
 from aiperf.dataset.graph.adapters.dynamo.trace_reader import (
+    AgentTraceRecord,
     DynamoTraceAdapterError,
+    DynamoTraceReadError,
     discover_segments,
+    parse_trace_line,
+    record_identity,
 )
 from aiperf.dataset.graph.adapters.dynamo.trie_lowering import (
     DEFAULT_VIRTUAL_BLOCK_SIZE,
@@ -94,31 +94,6 @@ _T = TypeVar("_T")
 # for the graph + pool; the outer plain frame carries the trace tags alongside.
 _FRAME_ENCODER = msgspec.msgpack.Encoder()
 _FRAME_DECODER = msgspec.msgpack.Decoder()
-
-# Regexes for the grouping scan. Every field they capture (``session_id``, the
-# parent links, ``trace_block_size``) precedes ``input_sequence_hashes`` in the
-# wire order, so the caller bounds every search to the prefix before that array
-# and the giant hash lists are never scanned. ``"session_id":"`` cannot match
-# inside ``"parent_session_id":"`` (the char before ``session_id`` there is ``_``,
-# not ``"``), so the anchored quote reliably isolates the real session id.
-_SESSION_RE = re.compile(rb'"session_id":"([^"]+)"')
-_PARENT_TRAJ_RE = re.compile(rb'"parent_trajectory_id":"([^"]+)"')
-_PARENT_SESSION_RE = re.compile(rb'"parent_session_id":"([^"]+)"')
-_BLOCK_SIZE_RE = re.compile(rb'"trace_block_size":\s*(\d+)')
-_REQUEST_END_MARK = b'"event_type":"request_end"'
-_HASHES_KEY = b'"input_sequence_hashes"'
-
-# Hash-free scalar reads for the OPTIONAL peak-context selection scan. Every
-# field precedes ``input_sequence_hashes`` in the wire order (``input_length``
-# lives inside ``replay`` before its hash array; ``input_tokens`` /
-# ``output_tokens`` are ``request`` fields before ``replay``), so the caller's
-# prefix bound keeps them hash-free. ``input_length`` appears ONLY in replay, so
-# the regex reliably isolates it. These MIRROR
-# :func:`~aiperf.dataset.graph.adapters.shared.peak_context.dynamo_tree_peak_context`
-# so the parent's scan-based tree selection matches the serial helper.
-_INPUT_LENGTH_RE = re.compile(rb'"input_length":\s*(\d+)')
-_INPUT_TOKENS_RE = re.compile(rb'"input_tokens":\s*(\d+)')
-_OUTPUT_TOKENS_RE = re.compile(rb'"output_tokens":\s*(\d+)')
 
 _TIMEOUT_HINT = (
     "dynamo graph build worker produced no result for one session-tree batch: "
@@ -234,7 +209,7 @@ def _contiguous_weight_batches(
 
 @dataclass(slots=True)
 class _GroupingScan:
-    """Result of the parent's hash-free grouping scan over every segment.
+    """Result of the parent's serial-equivalent grouping scan over every segment.
 
     ``request_end_sessions`` are the sessions that carry at least one
     ``request_end`` (the serial build's ``chains`` keys); ``parent_link`` maps a
@@ -263,139 +238,98 @@ def _open_raw(path: Path) -> IO[bytes]:
     return path.open("rb")
 
 
-def _line_peak_context(line: bytes, end: int) -> int:
-    """Hash-free ``input_length(+output)`` peak for ONE request_end line prefix.
-
-    Mirrors
-    :func:`~aiperf.dataset.graph.adapters.shared.peak_context.dynamo_tree_peak_context`
-    exactly: ``replay.input_length`` when present, else ``input_tokens`` (a
-    recorded 0 is treated as absent -> 1, matching the helper's truthiness
-    fallback), else 1; plus ``output_tokens`` or 0. Searches only the prefix
-    before ``input_sequence_hashes`` so no hash array is scanned.
-    """
-    il_match = _INPUT_LENGTH_RE.search(line, 0, end)
-    if il_match is not None:
-        input_length = int(il_match.group(1))
-    else:
-        it_match = _INPUT_TOKENS_RE.search(line, 0, end)
-        input_length = int(it_match.group(1)) if it_match is not None else 0
-        if input_length == 0:
-            input_length = 1
-    ot_match = _OUTPUT_TOKENS_RE.search(line, 0, end)
-    output_tokens = int(ot_match.group(1)) if ot_match is not None else 0
-    return input_length + output_tokens
+def _parse_typed_line(line: bytes, *, segment: Path) -> AgentTraceRecord | None:
+    """Apply the serial reader's wire and model semantics to one raw line."""
+    raw = parse_trace_line(line, source=str(segment))
+    if raw is None:
+        return None
+    try:
+        return AgentTraceRecord.model_validate(raw)
+    except Exception as exc:
+        raise DynamoTraceReadError(
+            f"failed to parse trace record: {exc!s} (raw keys: {sorted(raw.keys())})"
+        ) from exc
 
 
-def _scan_one_file(segment: Path, *, capture_peak: bool = False) -> _GroupingScan:
-    """Scan ONE segment for grouping fields, NO hash parse (thread worker).
+def _accumulate_scan_record(
+    scan: _GroupingScan,
+    seen: set[tuple[object, ...]],
+    record: AgentTraceRecord,
+    *,
+    line_size: int,
+    capture_peak: bool,
+) -> None:
+    """Apply one validated record using the serial collector's update order."""
+    from aiperf.dataset.graph.adapters.shared.peak_context import (
+        dynamo_tree_peak_context,
+    )
 
-    For each raw line the search is bounded to the bytes BEFORE
-    ``"input_sequence_hashes"`` (found with one cheap ``bytes.find``), so the
-    multi-kilobyte hash array is never scanned by a regex. A line with no
-    ``session_id`` in that prefix has no ``agent_context`` and is ignored -- the
-    serial path drops those records the same way. Runs under a thread: gzip
-    decompression releases the GIL, so N segments scan concurrently.
+    context = record.agent_context
+    if context is None:
+        return
+    identity = record_identity(record)
+    if identity is not None:
+        if identity in seen:
+            return
+        seen.add(identity)
+    session_id = context.session_id
+    scan.session_weight[session_id] = scan.session_weight.get(session_id, 0) + line_size
+    if record.event_type == "request_end":
+        scan.request_end_sessions.add(session_id)
+        if record.request is not None and record.request.replay is not None:
+            scan.block_sizes.add(record.request.replay.trace_block_size)
+        if capture_peak:
+            scan.session_peak[session_id] = max(
+                scan.session_peak.get(session_id, 0),
+                dynamo_tree_peak_context((record,)),
+            )
+    parent = context.parent_trajectory_id or context.parent_session_id
+    if parent and parent != session_id:
+        scan.parent_link.setdefault(session_id, parent)
 
-    ``capture_peak`` (only when a selection knob is set) additionally records the
-    per-session peak context over its ``request_end`` records via
-    :func:`_line_peak_context`, so the parent can screen trees by
-    ``--max-context-length`` / cap them by ``--num-dataset-entries`` before the
-    build. It is OFF by default so the knob-less scan pays no extra regex cost.
-    """
-    partial = _GroupingScan()
-    session_weight: dict[str, int] = defaultdict(int)
-    session_peak: dict[str, int] = defaultdict(int)
+
+def _scan_one_file(
+    segment: Path,
+    *,
+    scan: _GroupingScan,
+    seen: set[tuple[object, ...]],
+    capture_peak: bool,
+) -> None:
+    """Apply one source-ordered segment to the serial-equivalent grouping scan."""
     with _open_raw(segment) as handle:
         for line in handle:
-            cut = line.find(_HASHES_KEY)
-            end = len(line) if cut < 0 else cut
-            match = _SESSION_RE.search(line, 0, end)
-            if match is None:
+            if not line.strip():
                 continue
-            sid = match.group(1).decode()
-            session_weight[sid] += len(line)
-            if line.find(_REQUEST_END_MARK, 0, end) != -1:
-                partial.request_end_sessions.add(sid)
-                block_match = _BLOCK_SIZE_RE.search(line, 0, end)
-                if block_match is not None:
-                    partial.block_sizes.add(int(block_match.group(1)))
-                if capture_peak:
-                    peak = _line_peak_context(line, end)
-                    if peak > session_peak[sid]:
-                        session_peak[sid] = peak
-            if sid not in partial.parent_link:
-                parent_match = _PARENT_TRAJ_RE.search(
-                    line, 0, end
-                ) or _PARENT_SESSION_RE.search(line, 0, end)
-                if parent_match is not None:
-                    parent = parent_match.group(1).decode()
-                    if parent and parent != sid:
-                        partial.parent_link[sid] = parent
-    partial.session_weight = dict(session_weight)
-    partial.session_peak = dict(session_peak)
-    return partial
+            record = _parse_typed_line(line, segment=segment)
+            if record is None:
+                continue
+            _accumulate_scan_record(
+                scan, seen, record, line_size=len(line), capture_peak=capture_peak
+            )
 
 
 def _scan_grouping(
     path: str | Path, *, threads: int, capture_peak: bool = False
 ) -> _GroupingScan:
-    """Phase 1: extract session ids + parent links + block size, NO hash parse.
+    """Phase 1: scan canonical records in serial source order.
 
-    Scans every segment in parallel across a thread pool (gzip decompression
-    releases the GIL) and merges the per-segment partials IN SEGMENT ORDER, so
-    the ``parent_link`` "first non-self parent wins" resolution is identical to
-    the serial reader's global left-to-right scan. Block sizes are collected only
-    from ``request_end`` records carrying a session (matching ``_resolve_block_size``
-    over the built chains); a mix fails loud.
-
-    ``capture_peak`` propagates to each :func:`_scan_one_file` so the per-session
-    peak context is aggregated (max across segments -- a session's records may
-    span files) for the optional filter-then-cap tree selection.
+    ``threads`` remains part of the call contract, but global first-seen
+    de-duplication requires that aggregation occur before any metadata update.
+    Parsing and validating each line also keeps envelope, escaping, and schema
+    semantics identical to the serial reader.
     """
-    segments = discover_segments(Path(path))
-    workers = max(1, min(threads, len(segments)))
-    scan_fn = functools.partial(_scan_one_file, capture_peak=capture_peak)
-    if workers == 1:
-        partials = [scan_fn(seg) for seg in segments]
-    else:
-        with ThreadPoolExecutor(max_workers=workers) as pool:
-            partials = list(pool.map(scan_fn, segments))
-
+    _ = threads
     merged = _GroupingScan()
-    session_weight: dict[str, int] = defaultdict(int)
-    session_peak: dict[str, int] = defaultdict(int)
-    block_sizes: set[int] = set()
-    # Segment order (ThreadPoolExecutor.map preserves input order) -> first
-    # non-self parent from the earliest segment wins, as the serial scan does.
-    for partial in partials:
-        merged.request_end_sessions |= partial.request_end_sessions
-        for sid, parent in partial.parent_link.items():
-            if sid not in merged.parent_link:
-                merged.parent_link[sid] = parent
-        for sid, weight in partial.session_weight.items():
-            session_weight[sid] += weight
-        for sid, peak in partial.session_peak.items():
-            if peak > session_peak[sid]:
-                session_peak[sid] = peak
-        block_sizes |= partial.block_sizes
+    seen: set[tuple[object, ...]] = set()
+    for segment in discover_segments(Path(path)):
+        _scan_one_file(segment, scan=merged, seen=seen, capture_peak=capture_peak)
 
-    if len(block_sizes) > 1:
+    if len(merged.block_sizes) > 1:
         raise DynamoTraceAdapterError(
             f"mixed replay trace_block_size values are not supported: "
-            f"{sorted(block_sizes)}"
+            f"{sorted(merged.block_sizes)}"
         )
-    # The serial reader validates ``trace_block_size`` as ``ge=1``, so a recorded
-    # zero must hard-fail here too: silently substituting the default would make
-    # the same malformed corpus mis-benchmark on the fused path and abort on the
-    # serial one, purely on which side of the parallel threshold it landed.
-    if 0 in block_sizes:
-        raise DynamoTraceAdapterError(
-            "replay trace_block_size 0 is corrupt: the serial reader rejects it "
-            "(ge=1) and the fused path must not substitute a default"
-        )
-    merged.session_weight = dict(session_weight)
-    merged.session_peak = dict(session_peak)
-    merged.block_size = next(iter(block_sizes), DEFAULT_VIRTUAL_BLOCK_SIZE)
+    merged.block_size = next(iter(merged.block_sizes), DEFAULT_VIRTUAL_BLOCK_SIZE)
     return merged
 
 
@@ -422,12 +356,15 @@ def _shuffle_produce_segment(
     try:
         with _open_raw(segment) as handle:
             for line in handle:
-                cut = line.find(_HASHES_KEY)
-                end = len(line) if cut < 0 else cut
-                match = _SESSION_RE.search(line, 0, end)
-                if match is None:
+                if not line.strip():
                     continue
-                batch = session_to_batch.get(match.group(1).decode())
+                record = _parse_typed_line(line, segment=segment)
+                if record is None:
+                    continue
+                context = record.agent_context
+                if context is None:
+                    continue
+                batch = session_to_batch.get(context.session_id)
                 if batch is None:
                     continue
                 writer = writers.get(batch)
@@ -493,7 +430,11 @@ def _shuffle_to_batch_files(
     own fragments. The deterministic merge preserves global source order.
     """
     segments = discover_segments(Path(path))
-    workers = max(1, min(threads, len(segments)))
+    # A producer can open one fragment writer for every batch. Cap active
+    # producers so writer descriptors never exceed the same budget that caps
+    # final batch count; the subsequent merge needs only two more descriptors.
+    producer_limit = max(1, _handle_budget() // max(1, batch_count))
+    workers = max(1, min(threads, len(segments), producer_limit))
     produce = functools.partial(
         _shuffle_produce_segment,
         session_to_batch=session_to_batch,

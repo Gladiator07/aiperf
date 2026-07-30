@@ -356,6 +356,45 @@ def unwrap_sink_envelope(raw: dict[str, Any]) -> dict[str, Any]:
     return raw
 
 
+def parse_trace_line(
+    line: bytes | str, *, source: str = "trace"
+) -> dict[str, Any] | None:
+    """Parse one wire line with JSON and envelope semantics.
+
+    Returns ``None`` for schema-less uploader/control markers. Callers that need
+    typed validation should pass the returned mapping to ``AgentTraceRecord``.
+    """
+    try:
+        raw = orjson.loads(line)
+    except orjson.JSONDecodeError as exc:
+        raise DynamoTraceReadError(f"{source}: invalid JSON line: {exc}") from exc
+    if not isinstance(raw, dict):
+        raise DynamoTraceReadError(f"{source}: trace line must decode to an object")
+    record = unwrap_sink_envelope(raw)
+    if "schema" not in record:
+        return None
+    return record
+
+
+def record_identity(record: AgentTraceRecord) -> tuple[object, ...] | None:
+    """Return the serial collector's stable de-duplication key for a record."""
+    ctx = record.agent_context
+    session_id = ctx.session_id if ctx is not None else None
+    if record.event_type == "request_end":
+        if record.request is None:
+            return None
+        return ("request_end", session_id, record.request.request_id)
+    if record.tool is None:
+        return None
+    return (
+        record.event_type,
+        session_id,
+        record.tool.tool_call_id,
+        record.event_time_unix_ms,
+        record.tool.status,
+    )
+
+
 def iter_raw_records(path: Path | str) -> Iterator[dict[str, Any]]:
     """Stream raw JSON dicts (sink envelope unwrapped) from a file/prefix/dir."""
     p = Path(path)
@@ -366,12 +405,7 @@ def iter_raw_records(path: Path | str) -> Iterator[dict[str, Any]]:
                     line = raw_line.strip()
                     if not line:
                         continue
-                    try:
-                        rec = unwrap_sink_envelope(orjson.loads(line))
-                    except orjson.JSONDecodeError as e:
-                        raise DynamoTraceReadError(
-                            f"{segment}: invalid JSON line: {e}"
-                        ) from e
+                    rec = parse_trace_line(line, source=str(segment))
                     # Skip non-record marker lines the S3 uploader sidecar appends
                     # (e.g. a trailing {"verification": "trace-s3-uploader"}): a real
                     # dynamo record always carries the schema discriminator, so a
@@ -441,4 +475,6 @@ __all__ = [
     "discover_segments",
     "iter_raw_records",
     "iter_trace_records",
+    "parse_trace_line",
+    "record_identity",
 ]

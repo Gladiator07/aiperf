@@ -62,6 +62,7 @@ from aiperf.dataset.graph.adapters.dynamo.trace_reader import (
     EmptyDynamoTraceError,
     _dir_segment_sort_key,
     iter_trace_records,
+    record_identity,
     unwrap_sink_envelope,
 )
 from aiperf.dataset.graph.adapters.shared.idle_gap import (
@@ -92,6 +93,9 @@ if TYPE_CHECKING:
 
 _DEFAULT_TAG = "from-dynamo-trace"
 _SOURCE = "dynamo_trace"
+
+# Kept as the private compatibility seam used by the trace-report command.
+_record_identity = record_identity
 
 
 def _collect_chains(
@@ -927,31 +931,6 @@ def _intern_replay_hashes(record: AgentTraceRecord, table: dict[int, int]) -> No
     hashes[:] = [sd(h, h) for h in hashes]
 
 
-def _record_identity(record: AgentTraceRecord) -> tuple | None:
-    """Stable dedup key, or None when the record carries no usable identity.
-
-    Aggregated capture dirs can hold the SAME record twice: dynamo's dual file
-    sinks share one output path, and the tool-event ZMQ ingress republishes
-    into every subscribing process's local bus. request_end dedups on the
-    frontend-unique request_id; tool events on (type, call id, time, status).
-    """
-    ctx = record.agent_context
-    sid = ctx.session_id if ctx is not None else None
-    if record.event_type == "request_end":
-        if record.request is None:
-            return None
-        return ("request_end", sid, record.request.request_id)
-    if record.tool is None:
-        return None
-    return (
-        record.event_type,
-        sid,
-        record.tool.tool_call_id,
-        record.event_time_unix_ms,
-        record.tool.status,
-    )
-
-
 def _collect_records(
     path: str | Path,
     session_id_filter: str | None,
@@ -992,7 +971,7 @@ def _collect_records(
             # Replay-only record with no session identity: skip grouping.
             skipped_no_context += 1
             continue
-        identity = _record_identity(record)
+        identity = record_identity(record)
         if identity is not None:
             if identity in seen:
                 continue
