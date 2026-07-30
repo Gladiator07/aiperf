@@ -17,6 +17,8 @@ from aiperf.dataset.graph.models import (
     resolve_trace_graph,
 )
 from aiperf.dataset.graph.segment_ir.prefix_cache import (
+    CausalRequest,
+    compute_causal_prefix_hits,
     compute_shared_prefix_cache_counts,
     extract_prefix_cache_by_node,
     stamp_theoretical_prefix_cache,
@@ -29,8 +31,18 @@ from tests.unit.dataset.graph.segment_ir.conftest import (
 )
 
 
-def hash_node(node_id: str, hash_ids: list[int], t: float, order: int) -> TrieNode:
-    """A TrieNode whose input length follows from its block hashes (4 tokens per block)."""
+def hash_node(
+    node_id: str,
+    hash_ids: list[int],
+    t: float,
+    order: int,
+    api_time: float = 1.0,
+) -> TrieNode:
+    """A TrieNode whose input length follows from its block hashes (4 tokens per block).
+
+    `api_time` defaults to 1.0, so a node's blocks become cache-available one
+    time unit after its recorded start.
+    """
     return trie_node(
         node_id,
         hash_ids=hash_ids,
@@ -38,6 +50,7 @@ def hash_node(node_id: str, hash_ids: list[int], t: float, order: int) -> TrieNo
         output_length=8,
         t=t,
         order=order,
+        api_time=api_time,
     )
 
 
@@ -47,7 +60,9 @@ def llm(node_id: str) -> LlmNode:
 
 
 class TestComputeSharedPrefixCacheCounts:
-    """Counts are (hit_blocks, total_blocks) per node, scored against a cache seeded in recorded-time order."""
+    """Counts are (hit_blocks, total_blocks) per node, scored against a cache
+    seeded in recorded ARRIVAL order under causal availability: a block is a hit
+    only once the request that produced it has finished."""
 
     @pytest.mark.parametrize(
         ("nodes", "expected"),
@@ -76,9 +91,39 @@ class TestComputeSharedPrefixCacheCounts:
                 id="global_time_order_not_list_order",
             ),
             param(
+                # Same arrival: "first" is still in flight (it ends at 2.0) when
+                # "second" arrives at 1.0, so its block is not yet available and
+                # the flatten-order tiebreak cannot manufacture a hit.
                 [("second", [1], 1.0, 1), ("first", [1], 1.0, 0)],
+                {"first": (0, 1), "second": (0, 1)},
+                id="equal_t_concurrent_producer_is_not_yet_available",
+            ),
+            param(
+                # Same nodes, but "first" completes instantly (api_time 0), so
+                # its block IS available to the co-arriving "second".
+                [("second", [1], 1.0, 1, 1.0), ("first", [1], 1.0, 0, 0.0)],
                 {"first": (0, 1), "second": (1, 1)},
-                id="equal_t_tiebreak_by_flatten_order",
+                id="equal_t_instant_producer_is_available",
+            ),
+            param(
+                # "producer" arrives first but runs long (ends at 100.0);
+                # "consumer" arrives at 2.0 while it is still in flight, so the
+                # block it would have hit did not exist yet.
+                [("producer", [1], 0.0, 0, 100.0), ("consumer", [1], 2.0, 1)],
+                {"producer": (0, 1), "consumer": (0, 1)},
+                id="in_flight_producer_denies_hit",
+            ),
+            param(
+                # Two producers of block 1: the slow one arrives first, but
+                # availability is the MINIMUM end over producers, so the fast
+                # second producer makes the block available to "consumer".
+                [
+                    ("slow", [1], 0.0, 0, 100.0),
+                    ("fast", [1], 1.0, 1, 0.5),
+                    ("consumer", [1], 2.0, 2),
+                ],
+                {"slow": (0, 1), "fast": (0, 1), "consumer": (1, 1)},
+                id="min_end_over_producers_wins",
             ),
             param(
                 # b misses on 9, but its trailing 7 still enters the cache for c.
@@ -91,11 +136,61 @@ class TestComputeSharedPrefixCacheCounts:
     )  # fmt: skip
     def test_counts(
         self,
-        nodes: list[tuple[str, list[int], float, int]],
+        nodes: list[
+            tuple[str, list[int], float, int] | tuple[str, list[int], float, int, float]
+        ],
         expected: dict[str, tuple[int, int]],
     ) -> None:
         counts = compute_shared_prefix_cache_counts([hash_node(*n) for n in nodes])
         assert counts == expected
+
+
+class TestComputeCausalPrefixHits:
+    """The shared accounting every loader path routes through."""
+
+    def test_result_is_aligned_to_input_order_not_arrival_order(self) -> None:
+        """Hits come back positionally, so callers can zip against their own list."""
+        hits = compute_causal_prefix_hits(
+            [
+                CausalRequest(hash_ids=[1, 2], start=10.0, end=11.0),
+                CausalRequest(hash_ids=[1, 2], start=0.0, end=1.0),
+            ]
+        )
+        # Index 1 arrived FIRST and seeds the cache; index 0 scores off it.
+        assert hits == [2, 0]
+
+    def test_zero_width_intervals_degrade_to_order_only_bound(self) -> None:
+        """With end == start, a producer is available to anything strictly later."""
+        hits = compute_causal_prefix_hits(
+            [
+                CausalRequest(hash_ids=[1, 2], start=0.0, end=0.0),
+                CausalRequest(hash_ids=[1, 2, 3], start=1.0, end=1.0),
+            ]
+        )
+        assert hits == [0, 2]
+
+    def test_producer_finishing_exactly_at_consumer_start_is_available(self) -> None:
+        """Availability is inclusive: end <= start counts as a hit."""
+        hits = compute_causal_prefix_hits(
+            [
+                CausalRequest(hash_ids=[1], start=0.0, end=5.0),
+                CausalRequest(hash_ids=[1], start=5.0, end=6.0),
+            ]
+        )
+        assert hits == [0, 1]
+
+    def test_hit_never_exceeds_the_causal_bound(self) -> None:
+        """A long-running producer cannot be hit by anything that overlaps it."""
+        hits = compute_causal_prefix_hits(
+            [
+                CausalRequest(hash_ids=[1], start=0.0, end=100.0),
+                CausalRequest(hash_ids=[1], start=99.9, end=100.0),
+            ]
+        )
+        assert hits == [0, 0]
+
+    def test_empty_input_returns_empty(self) -> None:
+        assert compute_causal_prefix_hits([]) == []
 
 
 class TestStampTheoreticalPrefixCache:
