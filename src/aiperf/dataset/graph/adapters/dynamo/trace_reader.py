@@ -37,7 +37,7 @@ import gzip
 import io
 import re
 import zlib
-from collections.abc import Iterable, Iterator
+from collections.abc import Callable, Iterable, Iterator
 from pathlib import Path
 from typing import Any, Literal
 
@@ -395,6 +395,64 @@ def record_identity(record: AgentTraceRecord) -> tuple[object, ...] | None:
     )
 
 
+def resolve_parent(ctx: AgentContext) -> str | None:
+    """Return the session's parent id, or None when it is a forest root.
+
+    Real captures carry the subagent link in ``parent_trajectory_id``
+    (``trajectory_id == session_id`` in every observed record, so the parent's
+    trajectory id IS its session id); ``parent_session_id`` is a fallback for
+    older / hand-authored traces and is consulted only when no
+    ``parent_trajectory_id`` is present. A self-parent (parent == this session)
+    is passed through verbatim by dynamo's generic header mapping and means "no
+    parent", never a cycle, so it resolves to None here.
+
+    This is the SINGLE parent authority for every consumer of the trace -- the
+    chain parser's forest guard and the trace report both call it, so the
+    subagent hierarchy they each report can never diverge.
+    """
+    parent = ctx.parent_trajectory_id or ctx.parent_session_id
+    if not parent or parent == ctx.session_id:
+        return None
+    return parent
+
+
+def iter_session_records(
+    path: Path | str,
+    *,
+    session_id: str | None = None,
+    on_duplicate: Callable[[AgentTraceRecord], None] | None = None,
+    on_no_context: Callable[[AgentTraceRecord], None] | None = None,
+) -> Iterator[tuple[AgentContext, AgentTraceRecord]]:
+    """Stream (agent_context, record) pairs, deduped, skipping context-less records.
+
+    The SHARED pre-lowering fold: every consumer that groups dynamo records by
+    session goes through here, so the dedup identity and the two skip classes
+    are defined once rather than reimplemented per caller.
+
+    Records with no ``agent_context`` carry no session identity (replay-only
+    captures) and are skipped. Dynamo's dual file sinks can write the SAME
+    record into two files of one capture dir, so records are folded once by
+    :func:`record_identity`. Both skip classes are reported through the
+    optional callbacks -- callers that only need a count pass a counter
+    increment; callers that need the record itself get it.
+    """
+    seen: set[tuple] = set()
+    for record in iter_trace_records(path, session_id=session_id):
+        ctx = record.agent_context
+        if ctx is None:
+            if on_no_context is not None:
+                on_no_context(record)
+            continue
+        identity = record_identity(record)
+        if identity is not None:
+            if identity in seen:
+                if on_duplicate is not None:
+                    on_duplicate(record)
+                continue
+            seen.add(identity)
+        yield ctx, record
+
+
 def iter_raw_records(path: Path | str) -> Iterator[dict[str, Any]]:
     """Stream raw JSON dicts (sink envelope unwrapped) from a file/prefix/dir."""
     p = Path(path)
@@ -474,7 +532,9 @@ __all__ = [
     "WorkerInfo",
     "discover_segments",
     "iter_raw_records",
+    "iter_session_records",
     "iter_trace_records",
     "parse_trace_line",
     "record_identity",
+    "resolve_parent",
 ]

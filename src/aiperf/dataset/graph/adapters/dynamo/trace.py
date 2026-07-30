@@ -48,6 +48,7 @@ from __future__ import annotations
 
 from collections import defaultdict
 from collections.abc import Container, Iterable
+from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
@@ -61,8 +62,9 @@ from aiperf.dataset.graph.adapters.dynamo.trace_reader import (
     DynamoTraceAdapterError,
     EmptyDynamoTraceError,
     _dir_segment_sort_key,
-    iter_trace_records,
+    iter_session_records,
     record_identity,
+    resolve_parent,
     unwrap_sink_envelope,
 )
 from aiperf.dataset.graph.adapters.shared.idle_gap import (
@@ -931,6 +933,18 @@ def _intern_replay_hashes(record: AgentTraceRecord, table: dict[int, int]) -> No
     hashes[:] = [sd(h, h) for h in hashes]
 
 
+@dataclass(slots=True)
+class _SkipCounter:
+    """Tallies records the shared fold skips, as an `iter_session_records` hook."""
+
+    n: int = 0
+    """Number of records seen."""
+
+    def count(self, record: AgentTraceRecord) -> None:
+        """Increment; the record itself is not needed, only the tally."""
+        self.n += 1
+
+
 def _collect_records(
     path: str | Path,
     session_id_filter: str | None,
@@ -962,38 +976,24 @@ def _collect_records(
     """
     by_session: dict[str, list[AgentTraceRecord]] = defaultdict(list)
     parent_link: dict[str, str] = {}
-    seen: set[tuple] = set()
-    skipped_no_context = 0
+    skipped = _SkipCounter()
     intern: dict[int, int] = {}
-    for record in iter_trace_records(path, session_id=session_id_filter):
-        ctx = record.agent_context
-        if ctx is None:
-            # Replay-only record with no session identity: skip grouping.
-            skipped_no_context += 1
-            continue
-        identity = record_identity(record)
-        if identity is not None:
-            if identity in seen:
-                continue
-            seen.add(identity)
+    for ctx, record in iter_session_records(
+        path,
+        session_id=session_id_filter,
+        on_no_context=skipped.count,
+    ):
         _intern_replay_hashes(record, intern)
         by_session[ctx.session_id].append(record)
-        # Subagent linkage: real captures carry it in ``parent_trajectory_id``
-        # (``trajectory_id == session_id`` in every observed record, so the
-        # parent's trajectory id IS its session id); ``parent_session_id`` is a
-        # fallback for older / hand-authored traces and is used only when no
-        # ``parent_trajectory_id`` is present. AgentContext is stamped per
-        # request from headers, so records of one session may disagree (parent
-        # header only on later calls). First non-self parent wins. This map is
-        # the SINGLE parent authority: the forest guard walks it and
-        # _records_to_chain receives the chain's parent from it, so the two can
-        # never diverge. A self-parent (parent == this session) is passed
-        # through verbatim by dynamo's generic header mapping and means "no
-        # parent", never a cycle.
-        parent = ctx.parent_trajectory_id or ctx.parent_session_id
-        if parent and parent != ctx.session_id and ctx.session_id not in parent_link:
+        # AgentContext is stamped per request from headers, so records of one
+        # session may disagree (parent header only on later calls). First
+        # non-self parent wins. This map is the SINGLE parent authority: the
+        # forest guard walks it and _records_to_chain receives the chain's
+        # parent from it, so the two can never diverge.
+        parent = resolve_parent(ctx)
+        if parent is not None and ctx.session_id not in parent_link:
             parent_link[ctx.session_id] = parent
-    return by_session, parent_link, skipped_no_context
+    return by_session, parent_link, skipped.n
 
 
 def _records_to_chain(

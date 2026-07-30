@@ -6,11 +6,13 @@ Aggregates Dynamo agent-trace metrics per session (`agent_context.session_id`)
 and trace-wide.
 
 Streams an `AgentTraceRecord` JSONL/JSONL.gz/segmented trace via
-`dynamo.trace_reader.iter_trace_records`, groups `request_end` records by
-`agent_context.session_id` (the unit of work in the current
-`dynamo.request.trace.v1` schema; `parent_session_id` links subagent sessions
-to their parent), and emits percentile aggregates for token counts, timings,
-kv_hit_rate, and queue_depth in json/table/csv format.
+`dynamo.trace_reader.iter_session_records` -- the same shared pre-lowering fold
+the graph adapter's chain parser consumes, so both agree on dedup identity, the
+skip classes, and (via `resolve_parent`) which session is a given session's
+parent. `request_end` records are grouped by `agent_context.session_id` (the
+unit of work in the current `dynamo.request.trace.v1` schema), and percentile
+aggregates for token counts, timings, kv_hit_rate, and queue_depth are emitted
+in json/table/csv format.
 
 Two views over the same fold:
 
@@ -56,10 +58,10 @@ from rich.console import Console
 from rich.table import Table
 
 from aiperf.common.finite import scrub_non_finite
-from aiperf.dataset.graph.adapters.dynamo.trace import _record_identity
 from aiperf.dataset.graph.adapters.dynamo.trace_reader import (
     AgentTraceRecord,
-    iter_trace_records,
+    iter_session_records,
+    resolve_parent,
 )
 
 OutFormat = Literal["json", "table", "csv"]
@@ -198,7 +200,8 @@ class SessionTraceReport:
     """Duplicated `request_end` records skipped (same session_id + request_id).
 
     Dynamo's dual file sinks can hold the SAME record twice in one capture dir;
-    the dedup identity matches the chain parser's (`trace._record_identity`).
+    the dedup identity IS the chain parser's -- both run the same shared fold
+    (`trace_reader.iter_session_records` / `trace_reader.record_identity`).
     """
     corpus: CorpusStats
     """Trace-wide rollup over the same records the per-session rows cover."""
@@ -374,6 +377,25 @@ def _to_dict(agg: _SessionAggregate) -> dict[str, Any]:
     }
 
 
+@dataclass(slots=True)
+class _SkipCounters:
+    """Counts the two skip classes the shared fold reports through callbacks."""
+
+    no_context: int = 0
+    """Records with no `agent_context` (replay-only capture lines)."""
+
+    duplicates: int = 0
+    """Records folded away because a dual-sink capture wrote them twice."""
+
+    def count_no_context(self, record: AgentTraceRecord) -> None:
+        """Callback for `iter_session_records(on_no_context=...)`."""
+        self.no_context += 1
+
+    def count_duplicate(self, record: AgentTraceRecord) -> None:
+        """Callback for `iter_session_records(on_duplicate=...)`."""
+        self.duplicates += 1
+
+
 def aggregate_by_session(
     path: str | Path,
     *,
@@ -400,27 +422,18 @@ def aggregate_by_session(
     """
     aggs: dict[str, _SessionAggregate] = {}
     corpus = _CorpusAggregate()
-    skipped_no_agent_context = 0
-    duplicate_records = 0
+    counters = _SkipCounters()
     skipped_over_limit = 0
-    seen: set[tuple] = set()
-    for rec in iter_trace_records(
-        path, event_types={"request_end"}, session_id=session_id
+    # The shared fold owns dedup and both skip classes, so this command and the
+    # chain parser can never disagree on which records a capture contains.
+    for ctx, rec in iter_session_records(
+        path,
+        session_id=session_id,
+        on_no_context=counters.count_no_context,
+        on_duplicate=counters.count_duplicate,
     ):
-        if rec.request is None:
+        if rec.event_type != "request_end" or rec.request is None:
             continue
-        ctx = rec.agent_context
-        if ctx is None:
-            skipped_no_agent_context += 1
-            continue
-        # Dynamo's dual file sinks can write the SAME record into two files of
-        # one capture dir; fold each identity once, mirroring the chain path.
-        identity = _record_identity(rec)
-        if identity is not None:
-            if identity in seen:
-                duplicate_records += 1
-                continue
-            seen.add(identity)
         agg = aggs.get(ctx.session_id)
         if agg is None:
             if limit is not None and len(aggs) >= limit:
@@ -428,15 +441,15 @@ def aggregate_by_session(
                 continue
             agg = aggs[ctx.session_id] = _SessionAggregate(session_id=ctx.session_id)
         agg.request_count += 1
-        _record_parent(agg, ctx.parent_session_id)
+        _record_parent(agg, resolve_parent(ctx))
         _record_workers(agg, rec)
         _record_metrics(agg, rec)
         _fold_corpus(corpus, rec, ctx.session_id)
     _count_children(aggs)
     return SessionTraceReport(
         rows=[_to_dict(aggs[k]) for k in sorted(aggs)],
-        skipped_no_agent_context=skipped_no_agent_context,
-        duplicate_records=duplicate_records,
+        skipped_no_agent_context=counters.no_context,
+        duplicate_records=counters.duplicates,
         corpus=_build_corpus_stats(corpus, aggs),
         skipped_over_limit=skipped_over_limit,
     )
