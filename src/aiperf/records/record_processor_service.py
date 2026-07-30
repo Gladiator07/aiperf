@@ -3,6 +3,7 @@
 import asyncio
 from typing import TYPE_CHECKING, Any
 
+from aiperf.common.aiperf_logger import AIPerfLogger
 from aiperf.common.base_component_service import BaseComponentService
 from aiperf.common.enums import (
     CommAddress,
@@ -47,6 +48,9 @@ from aiperf.records.inference_result_parser import InferenceResultParser
 
 if TYPE_CHECKING:
     from aiperf.config.resolution.plan import BenchmarkRun
+
+
+_logger = AIPerfLogger(__name__)
 
 
 class RecordProcessor(PullClientMixin, BaseComponentService):
@@ -170,15 +174,18 @@ class RecordProcessor(PullClientMixin, BaseComponentService):
         from aiperf.dataset.graph.workload_detect import resolve_graph_workload
 
         try:
-            self._drop_graph_overflow_records = await asyncio.to_thread(
+            result = await asyncio.to_thread(
                 lambda: resolve_graph_workload(self.run) is not None
             )
         except Exception as exc:  # noqa: BLE001 - preserve record-service startup
-            self.warning(
+            _logger.warning(
                 lambda exc=exc: f"Graph workload resolution failed; using default "
                 f"record emission behavior: {exc!r}"
             )
             self._drop_graph_overflow_records = False
+            return
+
+        self._drop_graph_overflow_records = result
 
     @on_message(MessageType.DATASET_CONFIGURED_NOTIFICATION)
     async def _on_dataset_configured(
