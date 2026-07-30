@@ -235,6 +235,138 @@ def test_format_json_envelope_carries_skip_counter(tmp_path: Path) -> None:
     assert [s["session_id"] for s in payload["sessions"]] == ["s-a"]
 
 
+def test_corpus_pools_raw_samples_not_per_session_percentiles(
+    tmp_path: Path,
+) -> None:
+    """Corpus percentiles pool raw records; a median-of-medians would differ."""
+    # s-a contributes 1,2,3 and s-b contributes 100. The pooled p50 over
+    # [1,2,3,100] is 2; the median of the per-session p50s (2 and 100) is 51.
+    trace = _write_trace(
+        tmp_path,
+        [
+            _request_end(session_id="s-a", ts_ms=1_000, ttft_ms=1.0),
+            _request_end(session_id="s-a", ts_ms=2_000, ttft_ms=2.0),
+            _request_end(session_id="s-a", ts_ms=3_000, ttft_ms=3.0),
+            _request_end(session_id="s-b", ts_ms=4_000, ttft_ms=100.0),
+        ],
+    )
+    report = aggregate_by_session(trace)
+    assert report.corpus.request_count == 4
+    assert report.corpus.session_count == 2
+    assert report.corpus.metrics["ttft_ms"]["count"] == 4.0
+    assert report.corpus.metrics["ttft_ms"]["p50"] == pytest.approx(2.0)
+    assert report.corpus.metrics["ttft_ms"]["max"] == pytest.approx(100.0)
+
+
+def test_corpus_counts_blocks_shared_across_sessions(tmp_path: Path) -> None:
+    """Blocks under >1 session are shared; repeats within one session are not."""
+    trace = _write_trace(
+        tmp_path,
+        [
+            _request_end(session_id="s-a", ts_ms=1_000, replay_hashes=[1, 2, 3]),
+            _request_end(session_id="s-a", ts_ms=2_000, replay_hashes=[1, 2, 9]),
+            _request_end(session_id="s-b", ts_ms=3_000, replay_hashes=[1, 7]),
+        ],
+    )
+    corpus = aggregate_by_session(trace).corpus
+    assert corpus.distinct_hashes == 5  # {1,2,3,9,7}
+    assert corpus.shared_hashes == 1  # only hash 1 spans s-a and s-b
+    assert corpus.replay_records == 3
+    assert corpus.block_sizes == [16]
+
+
+def test_corpus_dedup_ratio_from_per_session_entries(tmp_path: Path) -> None:
+    """Dedup ratio is 1 - distinct/sum-of-per-session-distinct."""
+    trace = _write_trace(
+        tmp_path,
+        [
+            _request_end(session_id="s-a", ts_ms=1_000, replay_hashes=[1, 2]),
+            _request_end(session_id="s-b", ts_ms=2_000, replay_hashes=[1, 2]),
+        ],
+    )
+    corpus = aggregate_by_session(trace).corpus
+    # per-session entries = 2 + 2 = 4, distinct = 2 -> half the entries are dupes.
+    assert corpus.cross_session_dedup_ratio == pytest.approx(0.5)
+
+
+def test_theoretical_hit_rate_is_leading_prefix_of_seen_blocks(
+    tmp_path: Path,
+) -> None:
+    """Hit rate is the index of the first never-before-seen block over block count."""
+    trace = _write_trace(
+        tmp_path,
+        [
+            # First record sees nothing: first block is unseen -> 0/2.
+            _request_end(session_id="s-a", ts_ms=1_000, replay_hashes=[1, 2]),
+            # Second reuses [1,2] then adds 3 -> first unseen at index 2 -> 2/3.
+            _request_end(session_id="s-a", ts_ms=2_000, replay_hashes=[1, 2, 3]),
+        ],
+    )
+    corpus = aggregate_by_session(trace).corpus
+    assert corpus.hit_rate_stats["count"] == 2.0
+    assert corpus.theoretical_hit_rate == pytest.approx((0.0 + 2 / 3) / 2)
+
+
+def test_mixed_block_sizes_are_all_reported(tmp_path: Path) -> None:
+    """A capture mixing trace_block_size values surfaces every distinct size."""
+    records = [
+        _request_end(session_id="s-a", ts_ms=1_000, replay_hashes=[1]),
+        _request_end(session_id="s-b", ts_ms=2_000, replay_hashes=[2]),
+    ]
+    records[1]["request"]["replay"]["trace_block_size"] = 64
+    trace = _write_trace(tmp_path, records)
+    assert aggregate_by_session(trace).corpus.block_sizes == [16, 64]
+
+
+def test_limit_dropped_records_counted_in_total(tmp_path: Path) -> None:
+    """Records dropped by ``limit`` stay in the denominator of the skip ratios."""
+    # Without this the ratio silently inflates: the dropped records vanish from
+    # total_records and every reported percentage is over a smaller corpus.
+    trace = _write_trace(
+        tmp_path,
+        [
+            _request_end(session_id="s-a", ts_ms=1_000),
+            _request_end(session_id="s-b", ts_ms=2_000),
+            _request_end(session_id="s-c", ts_ms=3_000),
+            _request_end(session_id=None, ts_ms=4_000),
+        ],
+    )
+    report = aggregate_by_session(trace, limit=1)
+    assert report.skipped_over_limit == 2
+    assert report.skipped_no_agent_context == 1
+    assert report.corpus.request_count == 1
+    assert report.total_records == 4
+
+
+def test_corpus_absent_when_no_sessions(tmp_path: Path) -> None:
+    """A replay-only trace yields an empty corpus rather than raising."""
+    trace = _write_trace(tmp_path, [_request_end(session_id=None, ts_ms=1_000)])
+    report = aggregate_by_session(trace)
+    assert report.rows == []
+    assert report.corpus.request_count == 0
+    assert report.corpus.session_count == 0
+    assert report.corpus.cross_session_dedup_ratio == 0.0
+    assert report.corpus.theoretical_hit_rate == 0.0
+    assert report.total_records == 1
+
+
+def test_format_json_envelope_carries_corpus_and_totals(tmp_path: Path) -> None:
+    """The JSON envelope exposes the corpus rollup and every skip counter."""
+    trace = _write_trace(
+        tmp_path,
+        [
+            _request_end(session_id="s-a", ts_ms=1_000, ttft_ms=5.0),
+            _request_end(session_id=None, ts_ms=2_000),
+        ],
+    )
+    payload = orjson.loads(_format_json(aggregate_by_session(trace)))
+    assert payload["total_records"] == 2
+    assert payload["skipped_over_limit"] == 0
+    corpus = payload["corpus"]
+    assert corpus["request_count"] == 1
+    assert corpus["metrics"]["ttft_ms"]["p50"] == pytest.approx(5.0)
+
+
 def test_format_csv_headers_and_rows(tmp_path: Path) -> None:
     """CSV output emits one header line plus one row per session, with flattened metric columns."""
     trace = _write_trace(

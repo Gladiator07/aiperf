@@ -202,14 +202,21 @@ class SessionTraceReport:
     """
     corpus: CorpusStats
     """Trace-wide rollup over the same records the per-session rows cover."""
+    skipped_over_limit: int = 0
+    """Records dropped because `limit` distinct sessions were already seen.
+
+    Counted so the skip ratios stay honest: without this the denominator would
+    silently exclude everything `--limit` discarded.
+    """
 
     @property
     def total_records(self) -> int:
-        """Every `request_end` record seen, including both skip classes."""
+        """Every `request_end` record seen, across all skip classes."""
         return (
             self.corpus.request_count
             + self.skipped_no_agent_context
             + self.duplicate_records
+            + self.skipped_over_limit
         )
 
 
@@ -395,6 +402,7 @@ def aggregate_by_session(
     corpus = _CorpusAggregate()
     skipped_no_agent_context = 0
     duplicate_records = 0
+    skipped_over_limit = 0
     seen: set[tuple] = set()
     for rec in iter_trace_records(
         path, event_types={"request_end"}, session_id=session_id
@@ -416,6 +424,7 @@ def aggregate_by_session(
         agg = aggs.get(ctx.session_id)
         if agg is None:
             if limit is not None and len(aggs) >= limit:
+                skipped_over_limit += 1
                 continue
             agg = aggs[ctx.session_id] = _SessionAggregate(session_id=ctx.session_id)
         agg.request_count += 1
@@ -429,6 +438,7 @@ def aggregate_by_session(
         skipped_no_agent_context=skipped_no_agent_context,
         duplicate_records=duplicate_records,
         corpus=_build_corpus_stats(corpus, aggs),
+        skipped_over_limit=skipped_over_limit,
     )
 
 
@@ -456,6 +466,7 @@ def _format_json(report: SessionTraceReport) -> str:
                 "sessions": report.rows,
                 "skipped_no_agent_context": report.skipped_no_agent_context,
                 "duplicate_records": report.duplicate_records,
+                "skipped_over_limit": report.skipped_over_limit,
                 "total_records": report.total_records,
             }
         ),
@@ -595,6 +606,13 @@ def _format_skips(report: SessionTraceReport, console: Console) -> None:
             f"request_end records ({_pct(report.duplicate_records, total)}) "
             "-- dual file sinks)[/dim]"
         )
+    if report.skipped_over_limit:
+        console.print(
+            f"[yellow](--limit dropped {report.skipped_over_limit:,} of {total:,} "
+            f"records ({_pct(report.skipped_over_limit, total)}) belonging to "
+            "sessions past the cap; corpus stats cover the capped subset only)"
+            "[/yellow]"
+        )
 
 
 def _format_table(rows: list[dict[str, Any]], console: Console) -> None:
@@ -609,11 +627,11 @@ def _format_table(rows: list[dict[str, Any]], console: Console) -> None:
         box=box.SIMPLE_HEAVY,
         title="Dynamo trace aggregate",
     )
-    table.add_column("session_id", style="cyan", overflow="fold")
-    table.add_column("parent", style="yellow", overflow="fold")
+    table.add_column("session_id", style="cyan", overflow="ellipsis", no_wrap=True)
+    table.add_column("parent", style="yellow", overflow="ellipsis", no_wrap=True)
     table.add_column("requests", justify="right")
     table.add_column("children", justify="right")
-    table.add_column("models", overflow="fold")
+    table.add_column("models", overflow="ellipsis", no_wrap=True)
     table.add_column("decode_w", justify="right")
     table.add_column("prefill_w", justify="right")
     metric_columns = (
@@ -735,10 +753,14 @@ def dynamo_trace_report(
                 "(dual file sinks)\n"
             )
         return
-    console = Console(width=120)
+    # The corpus table is a fixed 9 columns, so pin it like `analyze-trace`.
+    # The per-session listing is 15 columns wide and only readable on a real
+    # terminal, so let Rich size that one to the actual width.
     if per_session:
+        console = Console()
         _format_table(report.rows, console)
     else:
+        console = Console(width=120)
         _format_corpus(report, console)
     _format_skips(report, console)
     if output_file is not None:
