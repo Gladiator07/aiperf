@@ -22,6 +22,7 @@ from aiperf.dataset.graph.adapters.dynamo.trace import (
     from_dynamo_trace,
     root_of_sessions,
 )
+from aiperf.dataset.graph.adapters.dynamo.trace_reader import DynamoTraceReadError
 from aiperf.dataset.graph.adapters.shared.content import CorpusContentSynthesizer
 from aiperf.dataset.graph.models import ParsedGraph
 from tests.unit.dataset.graph.adapters.conftest import write_jsonl
@@ -313,7 +314,7 @@ def test_scan_rejects_zero_block_size(tmp_path: Path) -> None:
         tmp_path / "trace.jsonl",
         [_re(ts=1000, sid="P", hashes=[1, 2], ilen=32, bs=0)],
     )
-    with pytest.raises(DynamoTraceAdapterError, match="trace_block_size 0 is corrupt"):
+    with pytest.raises(DynamoTraceReadError, match="greater than or equal to 1"):
         trace_parallel._scan_grouping(p, threads=1)
 
 
@@ -568,7 +569,15 @@ def _write_shuffle_segments(src: Path, *, segments: int, lines: int) -> None:
         with gzip.open(src / f"trace.{segment:06d}.jsonl.gz", "wb") as handle:
             for index in range(lines):
                 handle.write(
-                    orjson.dumps({"session_id": f"s{index % 8}", "i": index}) + b"\n"
+                    orjson.dumps(
+                        _re(
+                            ts=segment * lines + index,
+                            sid=f"s{index % 8}",
+                            hashes=[index],
+                            ilen=1,
+                        )
+                    )
+                    + b"\n"
                 )
 
 
@@ -607,7 +616,7 @@ def test_shuffle_fragment_close_failure_propagates(
 
     def _open(path: Any, *args: Any, **kwargs: Any) -> Any:
         mode = args[0] if args else kwargs.get("mode", "rb")
-        if "w" in str(mode):
+        if "w" in str(mode) and "segment_" in str(path):
             return _CloseFailure()
         return real_gzip_open(path, *args, **kwargs)
 
