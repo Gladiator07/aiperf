@@ -58,11 +58,9 @@ from __future__ import annotations
 import functools
 import gzip
 import os
-import queue
 import re
 import shutil
 import tempfile
-import threading
 from collections import defaultdict
 from collections.abc import Sequence
 from concurrent.futures import ThreadPoolExecutor
@@ -401,86 +399,84 @@ def _scan_grouping(
     return merged
 
 
-# --- Phase 2: shuffle raw lines to per-batch temp files --------------------
+# --- Phase 2: ordered raw-line shuffle to per-batch temp files -------------
 
 
-_SHUFFLE_QUEUE_MAXSIZE = 8192
-_SHUFFLE_SENTINEL = object()
+_SHUFFLE_SUFFIX = ".jsonl.gz"
 
 
-def _shuffle_consume(
-    line_queue: queue.Queue[Any],
+def _shuffle_produce_segment(
+    segment_index: int,
+    segment: Path,
+    session_to_batch: dict[str, int],
     tmpdir: Path,
-    files: dict[int, Path],
-    *,
-    stop: threading.Event,
-    consumer_error: list[BaseException],
-) -> None:
-    """Sole writer thread: own every per-batch gzip writer and append routed lines.
+) -> dict[int, Path]:
+    """Write one segment's routed lines to source-local batch fragments.
 
-    Lifted out of :func:`_shuffle_to_batch_files` (closure branches count toward
-    the enclosing function's complexity). Records the first failure into
-    ``consumer_error`` and always sets ``stop`` on exit so producers unwind
-    instead of blocking forever in ``put()``.
+    Each fragment retains source line order. The parent merges fragments by
+    segment index before workers parse them, preserving serial first-seen
+    deduplication and parent-link semantics.
     """
     writers: dict[int, IO[bytes]] = {}
+    paths: dict[int, Path] = {}
     try:
-        while True:
-            item = line_queue.get()
-            if item is _SHUFFLE_SENTINEL:
-                return
-            batch, data = item
-            writer = writers.get(batch)
-            if writer is None:
-                fpath = tmpdir / f"batch_{batch:05d}.jsonl.gz"
-                # Long-lived per-batch writer, closed in the finally below;
-                # a per-line context manager would reopen (and re-header)
-                # the gzip stream on every record.
-                writer = gzip.open(fpath, "wb", compresslevel=1)  # noqa: SIM115
-                writers[batch] = writer
-                files[batch] = fpath
-            writer.write(data)
-    except BaseException as exc:  # noqa: BLE001 - re-raised in the parent
-        consumer_error.append(exc)
+        with _open_raw(segment) as handle:
+            for line in handle:
+                cut = line.find(_HASHES_KEY)
+                end = len(line) if cut < 0 else cut
+                match = _SESSION_RE.search(line, 0, end)
+                if match is None:
+                    continue
+                batch = session_to_batch.get(match.group(1).decode())
+                if batch is None:
+                    continue
+                writer = writers.get(batch)
+                if writer is None:
+                    fragment = tmpdir / (
+                        f"segment_{segment_index:06d}_batch_{batch:05d}"
+                        f"{_SHUFFLE_SUFFIX}"
+                    )
+                    writer = gzip.open(fragment, "wb", compresslevel=1)  # noqa: SIM115
+                    writers[batch] = writer
+                    paths[batch] = fragment
+                writer.write(line if line.endswith(b"\n") else line + b"\n")
     finally:
-        stop.set()
+        close_error: BaseException | None = None
         for writer in writers.values():
             try:
                 writer.close()
-            except BaseException as exc:  # noqa: BLE001 - re-raised in the parent
-                consumer_error.append(exc)
+            except BaseException as exc:  # noqa: BLE001 - re-raised below
+                close_error = close_error or exc
+        if close_error is not None:
+            raise close_error
+    return paths
 
 
-def _shuffle_produce(
-    segment: Path,
-    line_queue: queue.Queue[Any],
-    session_to_batch: dict[str, int],
-    stop: threading.Event,
-) -> None:
-    """Decompress one segment and route each record line to its batch queue.
-
-    Lifted out of :func:`_shuffle_to_batch_files` for the same reason as
-    :func:`_shuffle_consume`. Returns early once ``stop`` is set (dead consumer).
-    """
-    with _open_raw(segment) as handle:
-        for line in handle:
-            cut = line.find(_HASHES_KEY)
-            end = len(line) if cut < 0 else cut
-            match = _SESSION_RE.search(line, 0, end)
-            if match is None:
-                continue
-            batch = session_to_batch.get(match.group(1).decode())
-            if batch is None:
-                continue
-            payload = (batch, line if line.endswith(b"\n") else line + b"\n")
-            while not stop.is_set():
-                try:
-                    line_queue.put(payload, timeout=0.1)
-                    break
-                except queue.Full:
-                    continue
+def _merge_ordered_shuffle_fragments(
+    fragments: list[dict[int, Path]], batch_count: int, tmpdir: Path
+) -> list[Path]:
+    """Merge segment fragments into source-ordered batch files."""
+    batch_files: list[Path] = []
+    for batch in range(batch_count):
+        output = tmpdir / f"batch_{batch:05d}{_SHUFFLE_SUFFIX}"
+        wrote_fragment = False
+        try:
+            with gzip.open(output, "wb", compresslevel=1) as destination:
+                for segment_fragments in fragments:
+                    fragment = segment_fragments.get(batch)
+                    if fragment is None:
+                        continue
+                    wrote_fragment = True
+                    with gzip.open(fragment, "rb") as source:
+                        shutil.copyfileobj(source, destination)
+            if wrote_fragment:
+                batch_files.append(output)
             else:
-                return
+                output.unlink(missing_ok=True)
+        except BaseException:
+            output.unlink(missing_ok=True)
+            raise
+    return batch_files
 
 
 def _shuffle_to_batch_files(
@@ -489,75 +485,23 @@ def _shuffle_to_batch_files(
     tmpdir: Path,
     *,
     threads: int,
+    batch_count: int,
 ) -> list[Path]:
-    """Phase 2: append each record line VERBATIM to its batch's gzip temp file.
+    """Route records to source-ordered per-batch temporary files.
 
-    Producer threads decompress the segments in parallel (gzip releases the GIL)
-    and hand each routed line ``(batch, bytes)`` to ONE consumer thread that owns
-    every batch writer -- so the open-file-descriptor count is bounded by the
-    batch count (not multiplied by the thread count) and no two threads ever
-    write the same file. Streaming through a bounded queue keeps resident memory
-    flat (never the whole re-sharded corpus). A line's session id (same
-    prefix-bounded regex as the scan) selects its batch; lines with no session id
-    (schema-less markers, replay-only records) or a session with no request_end
-    are dropped -- exactly the records the serial path never lowers. Verbatim
-    bytes mean the worker re-reads them through the unchanged reader (envelope
-    unwrap, dedup, interning all happen there), so hash parsing stays entirely
-    worker-side. Returns the batch temp-file paths in batch-index order
-    (contiguous global tree order).
+    Segment decompression remains parallel, but each producer writes only its
+    own fragments. The deterministic merge preserves global source order.
     """
     segments = discover_segments(Path(path))
-    line_queue: queue.Queue[Any] = queue.Queue(maxsize=_SHUFFLE_QUEUE_MAXSIZE)
-    files: dict[int, Path] = {}
-    # A consumer that dies (ENOSPC, write error) stops draining the bounded
-    # queue, which would block every producer in put() forever. Signal the
-    # producers to unwind and re-raise the cause in the parent.
-    stop = threading.Event()
-    consumer_error: list[BaseException] = []
-
-    consumer = threading.Thread(
-        target=_shuffle_consume,
-        args=(line_queue, tmpdir, files),
-        kwargs={"stop": stop, "consumer_error": consumer_error},
+    workers = max(1, min(threads, len(segments)))
+    produce = functools.partial(
+        _shuffle_produce_segment,
+        session_to_batch=session_to_batch,
+        tmpdir=tmpdir,
     )
-    consumer.start()
-    # A producer raising would otherwise propagate straight out past the
-    # ``finally``, masking the consumer error that CAUSED it (producers unwind
-    # on ``stop``, so the consumer's ENOSPC is the real cause). Hold it and let
-    # the consumer error win below.
-    producer_error: BaseException | None = None
-    try:
-        workers = max(1, min(threads, len(segments)))
-        with ThreadPoolExecutor(max_workers=workers) as pool:
-            list(
-                pool.map(
-                    lambda segment: _shuffle_produce(
-                        segment, line_queue, session_to_batch, stop
-                    ),
-                    segments,
-                )
-            )
-    except BaseException as exc:  # noqa: BLE001 - re-raised below
-        producer_error = exc
-    finally:
-        # A plain blocking put here can hang forever: if the consumer died AFTER
-        # producers saturated the bounded queue, nothing drains it and no one
-        # will ever signal ``not_full``. Once ``stop`` is set the consumer has
-        # already exited, so the sentinel is pointless -- skip it and join.
-        while not stop.is_set():
-            try:
-                line_queue.put(_SHUFFLE_SENTINEL, timeout=0.1)
-                break
-            except queue.Full:
-                continue
-        consumer.join()
-    # Consumer error wins: a producer that unwound on ``stop`` is downstream of
-    # it. Chain the producer error so neither is lost.
-    if consumer_error:
-        raise consumer_error[0] from producer_error
-    if producer_error is not None:
-        raise producer_error
-    return [files[batch] for batch in sorted(files)]
+    with ThreadPoolExecutor(max_workers=workers) as pool:
+        fragments = list(pool.map(produce, range(len(segments)), segments))
+    return _merge_ordered_shuffle_fragments(fragments, batch_count, tmpdir)
 
 
 # --- Phase 3: fused per-batch read+build in workers ------------------------
@@ -806,7 +750,11 @@ def _build_fused_parallel(
     tmpdir = Path(tempfile.mkdtemp(prefix="aiperf-dynamo-fused-"))
     try:
         batch_files = _shuffle_to_batch_files(
-            path, session_to_batch, tmpdir, threads=io_threads
+            path,
+            session_to_batch,
+            tmpdir,
+            threads=io_threads,
+            batch_count=len(root_batches),
         )
         tasks = ((str(bf), build_kwargs, max_depth) for bf in batch_files)
 

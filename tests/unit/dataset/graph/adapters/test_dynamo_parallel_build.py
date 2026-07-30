@@ -379,6 +379,66 @@ def test_parallel_cross_file_subagent_tree_preserved(
     _assert_same_shape_and_content(parallel, serial)
 
 
+def test_parallel_preserves_duplicate_identity_source_order(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The first duplicate request record remains authoritative across segments."""
+    d = tmp_path / "capture"
+    first = _re(ts=1000, sid="a", hashes=[10, 11], ilen=32)
+    second = _re(ts=2000, sid="a", hashes=[10, 11, 12], ilen=48)
+    second["request"]["request_id"] = first["request"]["request_id"]
+    write_jsonl(d / "a.jsonl", [first])
+    write_jsonl(d / "b.jsonl", [second])
+
+    serial = from_dynamo_trace(d, content_root_seed=_SEED)
+    _force_parallel(monkeypatch, workers=2)
+    parallel = from_dynamo_trace(d, content_root_seed=_SEED)
+
+    _assert_same_shape_and_content(parallel, serial)
+    assert [node.id for node in parallel.graph.nodes.values()] == ["a:0"]
+
+
+def test_parallel_preserves_first_parent_source_order(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The first non-self parent remains authoritative across segments."""
+    d = tmp_path / "capture"
+    child_a = _re(ts=1000, sid="child", parent="parent-a", hashes=[7, 8], ilen=32)
+    child_b = _re(ts=2000, sid="child", parent="parent-b", hashes=[9, 10], ilen=32)
+    parent_a = _re(ts=500, sid="parent-a", hashes=[1, 2], ilen=32)
+    parent_b = _re(ts=600, sid="parent-b", hashes=[3, 4], ilen=32)
+    write_jsonl(d / "a.jsonl", [parent_a, child_a])
+    write_jsonl(d / "b.jsonl", [parent_b, child_b])
+
+    serial = from_dynamo_trace(d, content_root_seed=_SEED)
+    _force_parallel(monkeypatch, workers=2)
+    parallel = from_dynamo_trace(d, content_root_seed=_SEED)
+
+    _assert_same_shape_and_content(parallel, serial)
+    assert ("parent-a:0", "child:0") in _edge_set(parallel)
+    assert ("parent-b:0", "child:0") not in _edge_set(parallel)
+
+
+def test_shuffle_merges_fragments_in_segment_order(tmp_path: Path) -> None:
+    """Final batch files concatenate source segments in order."""
+    d = tmp_path / "capture"
+    first = _re(ts=1000, sid="a", hashes=[10, 11], ilen=32)
+    second = _re(ts=2000, sid="a", hashes=[10, 11, 12], ilen=48)
+    second["request"]["request_id"] = first["request"]["request_id"]
+    write_jsonl(d / "a.jsonl", [first])
+    write_jsonl(d / "b.jsonl", [second])
+    tmpdir = tmp_path / "shuffle"
+    tmpdir.mkdir()
+
+    batch_files = trace_parallel._shuffle_to_batch_files(
+        d, {"a": 0}, tmpdir, threads=2, batch_count=1
+    )
+    with gzip.open(batch_files[0], "rb") as handle:
+        lines = handle.readlines()
+    assert orjson.loads(lines[0])["request"]["replay"]["input_length"] == 32
+    assert orjson.loads(lines[1])["request"]["replay"]["input_length"] == 48
+
+
 # --- 4. threshold fallback: no pool below threshold -----------------------
 
 
