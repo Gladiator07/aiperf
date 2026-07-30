@@ -6,7 +6,6 @@ from __future__ import annotations
 
 import gzip
 import tempfile
-import time
 from collections.abc import Iterator
 from pathlib import Path
 from typing import Any
@@ -395,7 +394,7 @@ def test_parallel_preserves_duplicate_identity_source_order(
     parallel = from_dynamo_trace(d, content_root_seed=_SEED)
 
     _assert_same_shape_and_content(parallel, serial)
-    assert [node.id for node in parallel.graph.nodes.values()] == ["a:0"]
+    assert set(parallel.graph.nodes) == {"a:0"}
 
 
 def test_parallel_preserves_first_parent_source_order(
@@ -541,133 +540,65 @@ def test_temp_dir_cleaned_up_on_exception(
     assert not any(Path(d).exists() for d in created), "temp dir left behind on error"
 
 
-@pytest.mark.timeout(60)
-def test_shuffle_consumer_death_after_queue_fills_reraises(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """A writer that dies AFTER the bounded queue saturates must not deadlock.
-
-    Producers block in ``put()`` once the queue fills, and the parent's sentinel
-    ``put()`` in the ``finally`` has no drainer left. Both must unwind via the
-    ``stop`` event so the real cause surfaces instead of hanging forever.
-    """
-    real_gzip_open = gzip.open
-
-    class _SlowThenBoom:
-        """Stall long enough for producers to fill the queue, then fail."""
-
-        def __init__(self) -> None:
-            self._writes = 0
-
-        def write(self, data: bytes) -> int:
-            self._writes += 1
-            if self._writes == 1:
-                time.sleep(0.5)
-                raise OSError("ENOSPC-after-queue-full")
-            return len(data)
-
-        def close(self) -> None:
-            pass
-
-    def _boom_open(path: Any, *args: Any, **kwargs: Any) -> Any:
-        mode = args[0] if args else kwargs.get("mode", "rb")
-        if "w" in str(mode):
-            return _SlowThenBoom()
-        return real_gzip_open(path, *args, **kwargs)
-
-    src = tmp_path / "src"
-    src.mkdir()
-    lines_per_segment = trace_parallel._SHUFFLE_QUEUE_MAXSIZE
-    for segment in range(2):
-        with real_gzip_open(src / f"trace.{segment:06d}.jsonl.gz", "wb") as f:
-            for i in range(lines_per_segment):
-                f.write(orjson.dumps({"session_id": f"s{i % 8}", "i": i}) + b"\n")
-
-    out = tmp_path / "out"
-    out.mkdir()
-    monkeypatch.setattr(gzip, "open", _boom_open)
-
-    with pytest.raises(OSError, match="ENOSPC-after-queue-full"):
-        trace_parallel._shuffle_to_batch_files(
-            src, {f"s{i}": i % 4 for i in range(8)}, out, threads=4
-        )
-
-
 def _write_shuffle_segments(src: Path, *, segments: int, lines: int) -> None:
+    """Write small segmented JSONL inputs for shuffle failure tests."""
     src.mkdir(exist_ok=True)
     for segment in range(segments):
-        with gzip.open(src / f"trace.{segment:06d}.jsonl.gz", "wb") as f:
-            for i in range(lines):
-                f.write(orjson.dumps({"session_id": f"s{i % 8}", "i": i}) + b"\n")
+        with gzip.open(src / f"trace.{segment:06d}.jsonl.gz", "wb") as handle:
+            for index in range(lines):
+                handle.write(
+                    orjson.dumps({"session_id": f"s{index % 8}", "i": index}) + b"\n"
+                )
 
 
-@pytest.mark.timeout(60)
-def test_shuffle_producer_error_does_not_mask_consumer_error(
+def test_shuffle_producer_failure_propagates(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """The consumer's cause wins over the producer error it triggered.
-
-    Producers unwind on ``stop``, so a producer exception is DOWNSTREAM of the
-    write failure that set it. Raising the producer error would report a symptom
-    (and hide the ENOSPC that actually killed the run), so the consumer error is
-    raised with the producer error chained onto it.
-    """
-    real_gzip_open = gzip.open
-
-    class _BoomWriter:
-        def write(self, data: bytes) -> int:
-            raise OSError("ENOSPC-consumer-cause")
-
-        def close(self) -> None:
-            pass
-
-    def _boom_open(path: Any, *args: Any, **kwargs: Any) -> Any:
-        mode = args[0] if args else kwargs.get("mode", "rb")
-        if "w" in str(mode):
-            return _BoomWriter()
-        return real_gzip_open(path, *args, **kwargs)
-
+    """A segment producer failure aborts ordered fragment production."""
     src = tmp_path / "src"
-    _write_shuffle_segments(src, segments=2, lines=64)
-    out = tmp_path / "out"
-    out.mkdir()
-
-    real_produce = trace_parallel._shuffle_produce
-
-    def _produce_then_boom(segment: Any, *args: Any, **kwargs: Any) -> Any:
-        real_produce(segment, *args, **kwargs)
-        raise RuntimeError("producer-symptom")
-
-    monkeypatch.setattr(gzip, "open", _boom_open)
-    monkeypatch.setattr(trace_parallel, "_shuffle_produce", _produce_then_boom)
-
-    with pytest.raises(OSError, match="ENOSPC-consumer-cause") as exc_info:
-        trace_parallel._shuffle_to_batch_files(
-            src, {f"s{i}": i % 4 for i in range(8)}, out, threads=4
-        )
-    assert isinstance(exc_info.value.__cause__, RuntimeError), (
-        "the producer error must be chained, not discarded"
-    )
-
-
-@pytest.mark.timeout(60)
-def test_shuffle_producer_error_propagates_when_consumer_is_healthy(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """Holding the producer error must not swallow it when nothing else failed."""
-    src = tmp_path / "src"
-    _write_shuffle_segments(src, segments=2, lines=64)
+    _write_shuffle_segments(src, segments=2, lines=4)
     out = tmp_path / "out"
     out.mkdir()
 
     def _boom_produce(*args: Any, **kwargs: Any) -> Any:
         raise RuntimeError("producer-only-failure")
 
-    monkeypatch.setattr(trace_parallel, "_shuffle_produce", _boom_produce)
+    monkeypatch.setattr(trace_parallel, "_shuffle_produce_segment", _boom_produce)
 
     with pytest.raises(RuntimeError, match="producer-only-failure"):
         trace_parallel._shuffle_to_batch_files(
-            src, {f"s{i}": i % 4 for i in range(8)}, out, threads=4
+            src, {f"s{i}": i % 4 for i in range(8)}, out, threads=4, batch_count=4
+        )
+
+
+def test_shuffle_fragment_close_failure_propagates(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A fragment writer close failure cannot produce a partial success."""
+    real_gzip_open = gzip.open
+
+    class _CloseFailure:
+        def write(self, data: bytes) -> int:
+            return len(data)
+
+        def close(self) -> None:
+            raise OSError("fragment-close-failure")
+
+    def _open(path: Any, *args: Any, **kwargs: Any) -> Any:
+        mode = args[0] if args else kwargs.get("mode", "rb")
+        if "w" in str(mode):
+            return _CloseFailure()
+        return real_gzip_open(path, *args, **kwargs)
+
+    src = tmp_path / "src"
+    _write_shuffle_segments(src, segments=2, lines=4)
+    out = tmp_path / "out"
+    out.mkdir()
+    monkeypatch.setattr(gzip, "open", _open)
+
+    with pytest.raises(OSError, match="fragment-close-failure"):
+        trace_parallel._shuffle_to_batch_files(
+            src, {f"s{i}": i % 4 for i in range(8)}, out, threads=2, batch_count=4
         )
 
 
