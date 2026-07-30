@@ -1527,7 +1527,10 @@ replay_sched_degraded = 1 if percentile(lag_ms, 99) > 500.0 else 0
 
 Ideal infinite-cache prefix hit rate implied by the trace's hash_id block
 overlap, as stamped by the WEKA loader. Emitted by
-`TheoreticalPrefixCacheAccumulator` on the `metric_records` channel.
+`TheoreticalPrefixCacheAccumulator` on the `metric_records` channel. Blocks are
+credited under causal availability (a producer must have FINISHED before the
+consumer arrives) — see the
+[full description](#theoretical-prefix-cache-hit-1) in the accumulator section.
 
 **Formula:**
 ```python
@@ -2132,7 +2135,7 @@ http_req_chunks_received = trace.response_chunks_count
 
 **Tag:** `theoretical_prefix_cache_hit` · **Unit:** `%` · **Console group:** [`CACHE`](#group-cache) (rendered as `LLM Metrics: Cache`)
 
-The cumulative infinite-cache prefix-hit rate over the trace's KV-block hash ids (Dynamo: recorded `input_sequence_hashes` whenever a record carries replay metadata, per-session virtual block ids otherwise). Hit accounting happens once at ingest time, not at runtime: each request's blocks are walked in recorded global-time order against a single per-trace set of already-seen blocks, yielding a leading-prefix hit-block count and a total-block count per request. The seen-set is scoped to a single emitted trace — one Dynamo session-tree, or one Weka trace file — never the whole corpus. Even for `hash_id_scope: "global"` corpora (recorded `t` is conversation-relative, so no cross-trace ordering exists) the counts are therefore a lower bound — a block another trace already sent still counts as a miss. The accumulator sums the per-request counts over valid profiling records:
+The cumulative infinite-cache prefix-hit rate over the trace's KV-block hash ids (Dynamo: recorded `input_sequence_hashes` whenever a record carries replay metadata, per-session virtual block ids otherwise). Hit accounting happens once at ingest time, not at runtime: each request's blocks are walked in recorded global ARRIVAL order against a single per-trace cache, yielding a leading-prefix hit-block count and a total-block count per request. Availability is CAUSAL — a block counts as a hit only once the request that produced it has FINISHED at or before the consumer's arrival, so a request is never credited against a block that did not physically exist yet. Under concurrency this matters: recorded file order is COMPLETION order, and a request can complete long after a later-arriving one. When a block has several producers, availability is the earliest of their completion times. Traces with no recorded durations degrade to the previous order-only bound. The seen-set is scoped to a single emitted trace — one Dynamo session-tree, or one Weka trace file — never the whole corpus. Even for `hash_id_scope: "global"` corpora (recorded `t` is conversation-relative, so no cross-trace ordering exists) the counts are therefore a lower bound — a block another trace already sent still counts as a miss. The accumulator sums the per-request counts over valid profiling records:
 
 ```text
 theoretical_prefix_cache_hit = 100 * sum(hit_blocks) / sum(total_blocks)

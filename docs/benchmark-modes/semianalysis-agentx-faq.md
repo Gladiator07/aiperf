@@ -470,7 +470,9 @@ Two things are deliberately *not* affected by the rewrite:
 ### Q: Is there a way to know the "ideal" cache-hit rate for a run?
 Yes. The benchmark computes a **theoretical prefix-cache hit/total** per turn — the hit rate a perfect
 prefix cache would achieve given the trace's block structure (accounting for blocks shared across a
-trace's own subagents, since they live in one cache namespace per trace). It is reported as the
+trace's own subagents, since they live in one cache namespace per trace). Turns are scored in recorded
+arrival order and a block only counts once the turn that produced it has finished, so concurrent
+in-flight turns never credit each other with blocks that did not exist yet. It is reported as the
 **Theoretical Prefix Cache Hit** metric in the results;
 [§7](#7-reading-the-results-metrics-validity-and-submission-requirements) explains how to compare it
 against the server-reported `Usage Prompt Cache *` metrics to see how much prefix-reuse you're
