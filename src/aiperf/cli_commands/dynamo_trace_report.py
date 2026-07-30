@@ -2,18 +2,40 @@
 # SPDX-License-Identifier: Apache-2.0
 """CLI subcommand: `aiperf dynamo trace-report <path>`.
 
-Aggregates Dynamo agent-trace metrics per session (`agent_context.session_id`).
+Aggregates Dynamo agent-trace metrics per session (`agent_context.session_id`)
+and trace-wide.
 
 Streams an `AgentTraceRecord` JSONL/JSONL.gz/segmented trace via
 `dynamo.trace_reader.iter_trace_records`, groups `request_end` records by
 `agent_context.session_id` (the unit of work in the current
 `dynamo.request.trace.v1` schema; `parent_session_id` links subagent sessions
-to their parent), and emits per-session percentile aggregates for token
-counts, timings, kv_hit_rate, and queue_depth in json/table/csv format.
+to their parent), and emits percentile aggregates for token counts, timings,
+kv_hit_rate, and queue_depth in json/table/csv format.
+
+Two views over the same fold:
+
+* the DEFAULT trace-wide rollup (:class:`CorpusStats`) -- pooled percentiles
+  over raw per-record samples plus replay-hash reuse facts, laid out like
+  `aiperf analyze-trace` (metrics as rows, percentiles as columns);
+* the per-session listing behind ``--per-session`` -- one row per session.
+
+Corpus percentiles pool RAW samples rather than reducing the per-session
+percentiles, because a median-of-medians is a different, weaker statistic that
+cannot be corrected after the per-session reduction has run.
+
+The replay block hashes drive a prefix analysis mirroring
+`synthesis.prefix_analyzer`: a theoretical infinite-cache hit rate (fraction of
+leading blocks already seen anywhere in the trace), the count of blocks shared
+across sessions, and the share of per-session hash entries that global dedup
+removes. The recorded `kv_hit_rate` mean is printed next to the theoretical
+rate so the two can be compared directly.
+
 Replay-only records (no `agent_context`) carry no session identity and are
-skipped with a counter. Duplicated `request_end` records (dynamo's dual file
-sinks can write the SAME record into two files of one capture dir) are folded
-once and counted separately, matching the chain parser's dedup identity.
+skipped with a counter, reported as a share of every record seen -- that share
+is also the part of the capture the graph adapter never sees. Duplicated
+`request_end` records (dynamo's dual file sinks can write the SAME record into
+two files of one capture dir) are folded once and counted separately, matching
+the chain parser's dedup identity.
 """
 
 from __future__ import annotations
@@ -33,6 +55,7 @@ from rich import box
 from rich.console import Console
 from rich.table import Table
 
+from aiperf.common.finite import scrub_non_finite
 from aiperf.dataset.graph.adapters.dynamo.trace import _record_identity
 from aiperf.dataset.graph.adapters.dynamo.trace_reader import (
     AgentTraceRecord,
@@ -44,11 +67,12 @@ OutFormat = Literal["json", "table", "csv"]
 app = App(
     name="trace-report",
     help=(
-        "Aggregate Dynamo agent-trace metrics per session. Streams "
-        "`request_end` records, groups them by `agent_context.session_id` "
-        "(`parent_session_id` gives the subagent hierarchy), and prints "
-        "percentile aggregates for token counts, timings, kv_hit_rate, and "
-        "queue_depth."
+        "Aggregate Dynamo agent-trace metrics. Streams `request_end` records, "
+        "groups them by `agent_context.session_id` (`parent_session_id` gives "
+        "the subagent hierarchy), and prints a trace-wide rollup: pooled "
+        "percentiles for token counts, timings, kv_hit_rate and queue_depth, "
+        "plus KV-block prefix reuse and a theoretical infinite-cache hit rate. "
+        "Use `--per-session` for the one-row-per-session listing."
     ),
 )
 
@@ -112,6 +136,57 @@ class _SessionAggregate:
 
 
 @dataclass(slots=True)
+class _CorpusAggregate:
+    """Trace-wide accumulator: pooled raw samples plus replay-hash reuse facts.
+
+    Pooling happens HERE, over raw per-record samples, because a corpus
+    percentile cannot be recovered from per-session percentiles after the fact
+    (a median-of-medians is a different, weaker statistic).
+    """
+
+    metrics: dict[str, list[float]] = field(default_factory=lambda: defaultdict(list))
+    """Raw per-record samples per numeric field, pooled across every session."""
+    hash_first_owner: dict[int, str] = field(default_factory=dict)
+    """First session id observed for each replay block hash."""
+    shared_hashes: set[int] = field(default_factory=set)
+    """Block hashes observed under more than one session id."""
+    per_session_hash_entries: int = 0
+    """Sum over sessions of that session's distinct-hash count."""
+    hit_rates: list[float] = field(default_factory=list)
+    """Per-record theoretical infinite-cache hit rates (see `_fold_replay`)."""
+    replay_records: int = 0
+    """Records carrying replay metadata."""
+    block_sizes: set[int] = field(default_factory=set)
+    """Distinct `trace_block_size` values seen across replay records."""
+
+
+@dataclass(slots=True)
+class CorpusStats:
+    """Trace-wide rollup over every `request_end` record with a session."""
+
+    request_count: int
+    """Total `request_end` records folded (sum over sessions)."""
+    session_count: int
+    """Distinct sessions aggregated."""
+    metrics: dict[str, dict[str, float]]
+    """Pooled percentiles per numeric field, over raw samples across sessions."""
+    replay_records: int
+    """Records carrying replay (KV block-hash) metadata."""
+    distinct_hashes: int
+    """Distinct replay block hashes across the whole trace."""
+    shared_hashes: int
+    """Block hashes seen under more than one session id."""
+    cross_session_dedup_ratio: float
+    """Fraction of per-session hash entries removed by global dedup (0.0-1.0)."""
+    theoretical_hit_rate: float
+    """Mean per-record infinite-cache hit rate (0.0-1.0)."""
+    hit_rate_stats: dict[str, float]
+    """Percentiles of the per-record theoretical hit rate."""
+    block_sizes: list[int]
+    """Distinct `trace_block_size` values; >1 means the trace mixes block sizes."""
+
+
+@dataclass(slots=True)
 class SessionTraceReport:
     """Per-session aggregation result for one Dynamo agent trace."""
 
@@ -125,6 +200,17 @@ class SessionTraceReport:
     Dynamo's dual file sinks can hold the SAME record twice in one capture dir;
     the dedup identity matches the chain parser's (`trace._record_identity`).
     """
+    corpus: CorpusStats
+    """Trace-wide rollup over the same records the per-session rows cover."""
+
+    @property
+    def total_records(self) -> int:
+        """Every `request_end` record seen, including both skip classes."""
+        return (
+            self.corpus.request_count
+            + self.skipped_no_agent_context
+            + self.duplicate_records
+        )
 
 
 def _percentiles(values: list[float]) -> dict[str, float]:
@@ -190,6 +276,66 @@ def _record_metrics(agg: _SessionAggregate, rec: AgentTraceRecord) -> None:
         agg.unique_hashes.update(rec.request.replay.input_sequence_hashes)
 
 
+def _fold_corpus(corpus: _CorpusAggregate, rec: AgentTraceRecord, sid: str) -> None:
+    """Fold one record's raw metric samples and replay hashes into the corpus.
+
+    The hit rate uses dynamo's algorithm (the same one
+    `synthesis.prefix_analyzer` applies to mooncake traces): the hit fraction
+    is the index of the FIRST block hash not yet seen anywhere in the trace,
+    over the record's block count -- i.e. a prefix hit under an infinite cache.
+    """
+    for f in _NUMERIC_FIELDS:
+        v = getattr(rec.request, f, None)
+        if isinstance(v, (int, float)) and not isinstance(v, bool):
+            corpus.metrics[f].append(float(v))
+
+    replay = rec.request.replay
+    if replay is None:
+        return
+    corpus.replay_records += 1
+    corpus.block_sizes.add(replay.trace_block_size)
+    hashes = replay.input_sequence_hashes
+    if not hashes:
+        return
+
+    first_unseen = len(hashes)
+    for idx, h in enumerate(hashes):
+        if h not in corpus.hash_first_owner:
+            first_unseen = idx
+            break
+    corpus.hit_rates.append(first_unseen / len(hashes))
+
+    for h in hashes:
+        owner = corpus.hash_first_owner.get(h)
+        if owner is None:
+            corpus.hash_first_owner[h] = sid
+        elif owner != sid:
+            corpus.shared_hashes.add(h)
+
+
+def _build_corpus_stats(
+    corpus: _CorpusAggregate, aggs: dict[str, _SessionAggregate]
+) -> CorpusStats:
+    """Reduce the corpus accumulator to the serializable rollup."""
+    per_session_entries = sum(len(a.unique_hashes) for a in aggs.values())
+    distinct = len(corpus.hash_first_owner)
+    dedup_ratio = 1.0 - (distinct / per_session_entries) if per_session_entries else 0.0
+    return CorpusStats(
+        request_count=sum(a.request_count for a in aggs.values()),
+        session_count=len(aggs),
+        metrics={f: _percentiles(vs) for f, vs in corpus.metrics.items()},
+        replay_records=corpus.replay_records,
+        distinct_hashes=distinct,
+        shared_hashes=len(corpus.shared_hashes),
+        cross_session_dedup_ratio=dedup_ratio,
+        theoretical_hit_rate=(
+            sum(corpus.hit_rates) / len(corpus.hit_rates) if corpus.hit_rates else 0.0
+        ),
+        hit_rate_stats=_percentiles(corpus.hit_rates),
+        block_sizes=sorted(corpus.block_sizes),
+    )
+
+
 def _count_children(aggs: dict[str, _SessionAggregate]) -> None:
     """Fold child-session counts onto each parent present in the aggregate set."""
     for agg in aggs.values():
@@ -242,10 +388,11 @@ def aggregate_by_session(
 
     Returns:
         A `SessionTraceReport` with per-session rows (sorted by session_id),
-        the count of skipped context-less (replay-only) records, and the count
-        of skipped duplicate records.
+        the count of skipped context-less (replay-only) records, the count of
+        skipped duplicate records, and the trace-wide `corpus` rollup.
     """
     aggs: dict[str, _SessionAggregate] = {}
+    corpus = _CorpusAggregate()
     skipped_no_agent_context = 0
     duplicate_records = 0
     seen: set[tuple] = set()
@@ -275,21 +422,43 @@ def aggregate_by_session(
         _record_parent(agg, ctx.parent_session_id)
         _record_workers(agg, rec)
         _record_metrics(agg, rec)
+        _fold_corpus(corpus, rec, ctx.session_id)
     _count_children(aggs)
     return SessionTraceReport(
         rows=[_to_dict(aggs[k]) for k in sorted(aggs)],
         skipped_no_agent_context=skipped_no_agent_context,
         duplicate_records=duplicate_records,
+        corpus=_build_corpus_stats(corpus, aggs),
     )
+
+
+def _corpus_to_dict(c: CorpusStats) -> dict[str, Any]:
+    """Serialize the corpus rollup into a JSON-safe dict."""
+    return {
+        "request_count": c.request_count,
+        "session_count": c.session_count,
+        "replay_records": c.replay_records,
+        "distinct_hashes": c.distinct_hashes,
+        "shared_hashes": c.shared_hashes,
+        "cross_session_dedup_ratio": c.cross_session_dedup_ratio,
+        "theoretical_hit_rate": c.theoretical_hit_rate,
+        "hit_rate_stats": c.hit_rate_stats,
+        "block_sizes": c.block_sizes,
+        "metrics": c.metrics,
+    }
 
 
 def _format_json(report: SessionTraceReport) -> str:
     return orjson.dumps(
-        {
-            "sessions": report.rows,
-            "skipped_no_agent_context": report.skipped_no_agent_context,
-            "duplicate_records": report.duplicate_records,
-        },
+        scrub_non_finite(
+            {
+                "corpus": _corpus_to_dict(report.corpus),
+                "sessions": report.rows,
+                "skipped_no_agent_context": report.skipped_no_agent_context,
+                "duplicate_records": report.duplicate_records,
+                "total_records": report.total_records,
+            }
+        ),
         option=orjson.OPT_INDENT_2,
     ).decode("utf-8")
 
@@ -337,6 +506,95 @@ def _format_csv(rows: list[dict[str, Any]]) -> str:
                 flat.append(mvals.get(stat, ""))
         writer.writerow(flat)
     return buf.getvalue()
+
+
+def _format_corpus(report: SessionTraceReport, console: Console) -> None:
+    """Render the trace-wide rollup: headline facts, prefix reuse, metric table.
+
+    Metrics are rows and percentiles are columns (transposed relative to the
+    per-session listing), matching `aiperf analyze-trace`'s report shape.
+    """
+    c = report.corpus
+    if not c.request_count:
+        console.print("[dim](no request_end records with agent_context)[/dim]")
+        return
+
+    console.print()
+    console.print("[bold]Dynamo Trace Report[/bold]")
+    console.print(f"Sessions:         {c.session_count:,}")
+    console.print(f"Requests:         {c.request_count:,}")
+    console.print(
+        f"Replay records:   {c.replay_records:,}"
+        + (
+            "  [dim](all)[/dim]"
+            if c.replay_records == c.request_count
+            else "  [yellow](some records fall back to virtual hashes)[/yellow]"
+        )
+    )
+    if c.block_sizes:
+        sizes = ", ".join(str(b) for b in c.block_sizes)
+        warn = "  [yellow](mixed)[/yellow]" if len(c.block_sizes) > 1 else ""
+        console.print(f"Block size:       {sizes}{warn}")
+    console.print()
+    console.print(f"Distinct blocks:  {c.distinct_hashes:,}")
+    console.print(
+        f"Shared blocks:    {c.shared_hashes:,}"
+        f"  [dim]({_pct(c.shared_hashes, c.distinct_hashes)} seen in >1 session)[/dim]"
+    )
+    console.print(
+        f"Cross-session dedup: {c.cross_session_dedup_ratio * 100:.1f}%"
+        "  [dim](per-session hash entries removed by global dedup)[/dim]"
+    )
+    console.print(
+        f"Theoretical hit rate: {c.theoretical_hit_rate:.4f}"
+        "  [dim](infinite cache, prefix-only)[/dim]"
+    )
+    recorded = c.metrics.get("kv_hit_rate", {}).get("mean")
+    if recorded is not None:
+        console.print(
+            f"Recorded kv_hit_rate: {recorded:.4f}"
+            f"  [dim](mean; delta {recorded - c.theoretical_hit_rate:+.4f})[/dim]"
+        )
+    console.print()
+
+    table = Table(title="Corpus Statistics", box=box.SIMPLE_HEAVY)
+    table.add_column("Metric", justify="right", style="cyan", no_wrap=True)
+    for stat in _PCT_STATS:
+        table.add_column(stat, justify="right", style="green", no_wrap=True)
+
+    ordered = [f for f in _NUMERIC_FIELDS if f in c.metrics]
+    for f in ordered:
+        vals = c.metrics[f]
+        table.add_row(f, *[_fmt_num(vals[s]) for s in _PCT_STATS])
+    if c.hit_rate_stats:
+        table.add_row(
+            "theoretical_hit_rate",
+            *[_fmt_num(c.hit_rate_stats[s]) for s in _PCT_STATS],
+        )
+    console.print(table)
+
+
+def _pct(part: int, whole: int) -> str:
+    """Format `part` as a percentage of `whole`; empty whole reads as 0%."""
+    return f"{(100.0 * part / whole) if whole else 0.0:.1f}%"
+
+
+def _format_skips(report: SessionTraceReport, console: Console) -> None:
+    """Print the skip counters as a share of every record seen."""
+    total = report.total_records
+    if report.skipped_no_agent_context:
+        console.print(
+            f"[dim](skipped {report.skipped_no_agent_context:,} of {total:,} "
+            f"request_end records "
+            f"({_pct(report.skipped_no_agent_context, total)}) without "
+            "agent_context -- replay-only, invisible to the graph adapter)[/dim]"
+        )
+    if report.duplicate_records:
+        console.print(
+            f"[dim](skipped {report.duplicate_records:,} of {total:,} duplicate "
+            f"request_end records ({_pct(report.duplicate_records, total)}) "
+            "-- dual file sinks)[/dim]"
+        )
 
 
 def _format_table(rows: list[dict[str, Any]], console: Console) -> None:
@@ -432,9 +690,30 @@ def dynamo_trace_report(
             help="Stop accumulating new sessions once N distinct session ids are seen.",
         ),
     ] = None,
+    per_session: Annotated[
+        bool,
+        Parameter(
+            name="--per-session",
+            help=(
+                "Print the per-session listing (one row per session) instead of "
+                "the trace-wide rollup. Ignored for json/csv."
+            ),
+        ),
+    ] = False,
+    output_file: Annotated[
+        Path | None,
+        Parameter(
+            name="--output-file",
+            help="Also write the full report as JSON to this path.",
+        ),
+    ] = None,
 ) -> None:
     """Aggregate Dynamo agent-trace metrics per agent_context.session_id."""
     report = aggregate_by_session(path, session_id=session_id, limit=limit)
+
+    if output_file is not None:
+        output_file.parent.mkdir(parents=True, exist_ok=True)
+        output_file.write_text(_format_json(report), encoding="utf-8")
 
     if out_format == "json":
         sys.stdout.write(_format_json(report))
@@ -442,32 +721,32 @@ def dynamo_trace_report(
         return
     if out_format == "csv":
         sys.stdout.write(_format_csv(report.rows))
+        total = report.total_records
         if report.skipped_no_agent_context:
             sys.stderr.write(
-                f"skipped {report.skipped_no_agent_context} request_end records "
+                f"skipped {report.skipped_no_agent_context} of {total} request_end "
+                f"records ({_pct(report.skipped_no_agent_context, total)}) "
                 "without agent_context (replay-only)\n"
             )
         if report.duplicate_records:
             sys.stderr.write(
-                f"skipped {report.duplicate_records} duplicate request_end "
-                "records (dual file sinks)\n"
+                f"skipped {report.duplicate_records} of {total} duplicate "
+                f"request_end records ({_pct(report.duplicate_records, total)}) "
+                "(dual file sinks)\n"
             )
         return
-    console = Console()
-    _format_table(report.rows, console)
-    if report.skipped_no_agent_context:
-        console.print(
-            f"[dim](skipped {report.skipped_no_agent_context} request_end "
-            "records without agent_context -- replay-only)[/dim]"
-        )
-    if report.duplicate_records:
-        console.print(
-            f"[dim](skipped {report.duplicate_records} duplicate request_end "
-            "records -- dual file sinks)[/dim]"
-        )
+    console = Console(width=120)
+    if per_session:
+        _format_table(report.rows, console)
+    else:
+        _format_corpus(report, console)
+    _format_skips(report, console)
+    if output_file is not None:
+        console.print(f"Report saved to {output_file}")
 
 
 __all__ = [
+    "CorpusStats",
     "SessionTraceReport",
     "aggregate_by_session",
     "app",
