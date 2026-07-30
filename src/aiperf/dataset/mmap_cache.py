@@ -712,6 +712,10 @@ def _graph_format_from_run(run: BenchmarkRun) -> str | None:
     DatasetManager graph setup resolve this state before cache consumers run;
     unresolved runs simply bypass caching.
     """
+    dataset = run.cfg.get_default_dataset()
+    explicit_format = getattr(dataset, "graph_format", None)
+    if explicit_format is not None:
+        return str(explicit_format)
     if run.resolved.graph_workload_resolved is not True:
         return None
     ref = run.resolved.graph_workload
@@ -889,9 +893,6 @@ def compute_cache_key_from_run(run: BenchmarkRun) -> str | None:
         or custom_dataset_type is not None
     )
     if not has_source:
-        return None
-
-    if run.resolved.graph_workload_resolved is not True:
         return None
 
     # Only trace / verbatim / weka datasets use the mmap cache. Non-trace

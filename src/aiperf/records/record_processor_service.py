@@ -169,9 +169,16 @@ class RecordProcessor(PullClientMixin, BaseComponentService):
         """Detect a graph-IR run off-thread; the sniff touches the dataset file."""
         from aiperf.dataset.graph.workload_detect import resolve_graph_workload
 
-        self._drop_graph_overflow_records = await asyncio.to_thread(
-            lambda: resolve_graph_workload(self.run) is not None
-        )
+        try:
+            self._drop_graph_overflow_records = await asyncio.to_thread(
+                lambda: resolve_graph_workload(self.run) is not None
+            )
+        except Exception as exc:  # noqa: BLE001 - preserve record-service startup
+            self.warning(
+                lambda exc=exc: f"Graph workload resolution failed; using default "
+                f"record emission behavior: {exc!r}"
+            )
+            self._drop_graph_overflow_records = False
 
     @on_message(MessageType.DATASET_CONFIGURED_NOTIFICATION)
     async def _on_dataset_configured(
