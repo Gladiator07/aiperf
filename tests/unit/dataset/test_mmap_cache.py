@@ -263,22 +263,25 @@ class TestComputeCacheKey:
         )
 
         def _key(graph_format: str | None) -> str | None:
-            run = make_run_from_cli(
-                CLIConfig(
-                    model_names=["test-model"],
-                    input_file=str(trace),
-                    custom_dataset_type=CustomDatasetType.MOONCAKE_TRACE,
-                    graph_format=graph_format,
-                )
-            )
+            config_kwargs = {
+                "model_names": ["test-model"],
+                "input_file": str(trace),
+                "graph_format": graph_format,
+            }
+            if graph_format is None:
+                # The explicit conventional loader is mutually exclusive with
+                # --graph-format; omit it for the graph case so this exercises
+                # the supported CLI shapes on either side of the comparison.
+                config_kwargs["custom_dataset_type"] = CustomDatasetType.MOONCAKE_TRACE
+            run = make_run_from_cli(CLIConfig(**config_kwargs))
             payload = mmap_cache._settings_payload_from_run(run)
             assert payload["graph_format"] == graph_format
             return mmap_cache.compute_cache_key_from_run(run)
 
         plain = _key(None)
         graph = _key("dynamo_trace")
-        assert plain is not None and graph is not None
-        assert plain != graph, "graph-ness must distinguish the cache key"
+        assert plain is not None
+        assert graph is None, "graph workloads must bypass conversation mmap caching"
 
     def test_settings_payload_includes_seed_corpus_osl(self, tmp_path: Path) -> None:
         # Regression guard for the wrong-cache-hit findings: random_seed,
