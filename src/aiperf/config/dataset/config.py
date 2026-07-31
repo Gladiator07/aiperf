@@ -612,8 +612,17 @@ class FileDataset(BaseConfig):
 
     @model_validator(mode="after")
     def _validate_graph_format_exclusivity(self) -> FileDataset:
-        """Reject a graph-adapter override plus an explicit custom loader."""
-        if self.graph_format is not None and "format" in self.model_fields_set:
+        """Reject a graph-adapter override plus an explicit custom loader.
+
+        Gates on the VALUE, not ``model_fields_set``: a config that survives a
+        serialization round-trip (the sweep orchestrator dumps each cell with
+        ``model_dump(mode="json", exclude_none=True)`` for the subprocess to
+        re-validate) carries ``format`` at its resolved default, which would
+        read as "explicitly set" and reject a valid graph_format-only config.
+        The default is never a real loader selection, so comparing against it
+        is equivalent for direct construction and round-trip alike.
+        """
+        if self.graph_format is not None and self.format != DatasetFormat.SINGLE_TURN:
             raise ValueError(
                 "graph_format (--graph-format) and format "
                 "(--custom-dataset-type) are mutually exclusive; remove one "
