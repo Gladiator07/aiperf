@@ -348,7 +348,10 @@ class TestResolveGraphTstarRatio:
             resolve_graph_tstar_ratio(phase, "trajectory_start_max_ratio") == expected
         )
 
-        revalidated = ConcurrencyPhase.model_validate(phase.model_dump(mode="json"))
+        # Mirror local_executor._prepare_run_artifacts exactly.
+        revalidated = ConcurrencyPhase.model_validate(
+            phase.model_dump(mode="json", exclude_none=True)
+        )
         assert (
             resolve_graph_tstar_ratio(revalidated, "trajectory_start_max_ratio")
             == expected
