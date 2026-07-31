@@ -458,9 +458,11 @@ def test_trajectory_ratios_scenario_applied_counts_as_explicit() -> None:
 
     ``resolve_graph_tstar_ratio`` treats an unset graph window as OFF, so a
     scenario auto-fill has to register as deliberate or the scenario's window is
-    a silent no-op. It reads ``model_fields_set`` rather than the
-    ``_..._explicitly_set`` snapshots precisely so an assignment counts -- the
-    snapshots stay frozen for the validator's own conflict check.
+    a silent no-op. It reads the serialized ``trajectory_start_explicit``
+    provenance flag (which ``BasePhaseConfig.__setattr__`` keeps current on
+    assignment) rather than the ``_..._explicitly_set`` snapshots precisely so
+    an assignment counts -- the snapshots stay frozen for the validator's own
+    conflict check.
     """
     from aiperf.config.phases import resolve_graph_tstar_ratio
 
@@ -468,8 +470,11 @@ def test_trajectory_ratios_scenario_applied_counts_as_explicit() -> None:
     phase = run.cfg.get_profiling_phases()[0]
     phase.trajectory_start_min_ratio = 0.2
     phase.trajectory_start_max_ratio = 0.9
+    # Hand-forge the "never authored" state the scenario auto-fill acts on:
+    # undo every provenance mark the two assignments above left behind.
     phase.model_fields_set.discard("trajectory_start_min_ratio")
     phase.model_fields_set.discard("trajectory_start_max_ratio")
+    phase.trajectory_start_explicit = False
     phase._trajectory_start_min_ratio_explicitly_set = False
     phase._trajectory_start_max_ratio_explicitly_set = False
     assert resolve_graph_tstar_ratio(phase, "trajectory_start_max_ratio") == 0.0

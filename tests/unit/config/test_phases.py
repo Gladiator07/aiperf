@@ -315,12 +315,44 @@ class TestResolveGraphTstarRatio:
         assert resolve_graph_tstar_ratio(phase, "trajectory_start_max_ratio") == 0.9
 
     def test_assignment_after_construction_counts(self) -> None:
-        # Reads live ``model_fields_set``, not the construction-time
-        # ``_..._explicitly_set`` snapshot, so a later assignment is not lost.
+        # ``__setattr__`` keeps the provenance flag current, not the
+        # construction-time ``_..._explicitly_set`` snapshot, so a later
+        # assignment is not lost.
         phase = self._phase()
         phase.trajectory_start_max_ratio = 1.0
         assert phase._trajectory_start_max_ratio_explicitly_set is False
         assert resolve_graph_tstar_ratio(phase, "trajectory_start_max_ratio") == 1.0
+
+    @pytest.mark.parametrize(
+        "authored",
+        [
+            param(None, id="never_authored"),
+            param(0.9, id="authored"),
+        ],
+    )  # fmt: skip
+    def test_provenance_survives_dump_validate_round_trip(
+        self, authored: float | None
+    ) -> None:
+        """The sweep orchestrator's round-trip must not invent a t* window.
+
+        ``model_fields_set`` is per-instance and does not survive
+        ``model_dump`` -> ``model_validate`` (every dumped key returns marked
+        "set"), and the sweep writes ``run_config.json`` per cell for the
+        subprocess to re-validate. Without the serialized provenance flag an
+        unauthored phase would resolve to the AGENTIC_REPLAY 0.75 default in
+        the cell but 0.0 standalone, silently engaging a snapshot chop.
+        """
+        phase = self._phase(trajectory_start_max_ratio=authored)
+        expected = authored or 0.0
+        assert (
+            resolve_graph_tstar_ratio(phase, "trajectory_start_max_ratio") == expected
+        )
+
+        revalidated = ConcurrencyPhase.model_validate(phase.model_dump(mode="json"))
+        assert (
+            resolve_graph_tstar_ratio(revalidated, "trajectory_start_max_ratio")
+            == expected
+        )
 
     def test_explicit_zero_leaves_window_off(self) -> None:
         # Both bounds, because validate_trajectory_start_range rejects an
