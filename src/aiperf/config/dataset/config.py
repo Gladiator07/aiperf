@@ -347,6 +347,25 @@ class FileDataset(BaseConfig):
         ),
     ]
 
+    format_explicit: Annotated[
+        bool,
+        Field(
+            default=False,
+            alias="_format_explicit",
+            description=(
+                "Internal provenance flag: True when `format` was named by the "
+                "author rather than resolved to its default. Pinned by "
+                "`_resolve_format_explicit` from `model_fields_set` at first "
+                "validation and SERIALIZED (unlike `entries_explicit`, which is "
+                "`exclude=True`) so it survives the sweep orchestrator's "
+                "`model_dump` -> subprocess `model_validate` round-trip; "
+                "`model_fields_set` does not, and a resolved-default `format` "
+                "would otherwise read as an explicit custom-loader selection "
+                "and reject a valid `graph_format`-only config."
+            ),
+        ),
+    ]
+
     graph_format: Annotated[
         GraphAdapterType | None,
         Field(
@@ -611,18 +630,24 @@ class FileDataset(BaseConfig):
     _use_think_time_only_explicitly_set: bool = False
 
     @model_validator(mode="after")
-    def _validate_graph_format_exclusivity(self) -> FileDataset:
-        """Reject a graph-adapter override plus an explicit custom loader.
+    def _resolve_format_explicit(self) -> FileDataset:
+        """Pin ``format`` provenance before it is lost to serialization.
 
-        Gates on the VALUE, not ``model_fields_set``: a config that survives a
-        serialization round-trip (the sweep orchestrator dumps each cell with
-        ``model_dump(mode="json", exclude_none=True)`` for the subprocess to
-        re-validate) carries ``format`` at its resolved default, which would
-        read as "explicitly set" and reject a valid graph_format-only config.
-        The default is never a real loader selection, so comparing against it
-        is equivalent for direct construction and round-trip alike.
+        ``model_fields_set`` is per-instance and does NOT survive a
+        ``model_dump`` -> ``model_validate`` round-trip, which the sweep
+        orchestrator performs for every cell (``local_executor`` writes
+        ``run_config.json``, ``subprocess_runner`` re-validates it). Latching
+        the intent into a serialized field keeps the exclusivity check below
+        reading true intent on both sides of that boundary.
         """
-        if self.graph_format is not None and self.format != DatasetFormat.SINGLE_TURN:
+        if "format_explicit" not in self.model_fields_set:
+            self.format_explicit = "format" in self.model_fields_set
+        return self
+
+    @model_validator(mode="after")
+    def _validate_graph_format_exclusivity(self) -> FileDataset:
+        """Reject a graph-adapter override plus an explicit custom loader."""
+        if self.graph_format is not None and self.format_explicit:
             raise ValueError(
                 "graph_format (--graph-format) and format "
                 "(--custom-dataset-type) are mutually exclusive; remove one "
