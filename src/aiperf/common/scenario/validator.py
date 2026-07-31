@@ -625,6 +625,12 @@ def _apply_trajectory_ratios(
             current = getattr(phase, ratio_field, None)
             if current != spec_default:
                 setattr(phase, ratio_field, spec_default)
+                # A scenario auto-fill IS a deliberate window on the graph-IR
+                # path, so pin the SERIALIZED provenance flag too --
+                # ``model_fields_set`` alone does not survive the sweep
+                # orchestrator's model_dump -> model_validate round-trip, and
+                # ``resolve_graph_tstar_ratio`` reads this flag.
+                phase.trajectory_start_explicit = True
                 _logger.info(
                     "Scenario %r: auto-set --%s=%s (was at default %s).",
                     spec.name,

@@ -315,6 +315,24 @@ class BasePhaseConfig(AdaptiveScalePhaseMixin, BaseConfig):
         ),
     ]
 
+    trajectory_start_explicit: Annotated[
+        bool,
+        Field(
+            default=False,
+            alias="_trajectory_start_explicit",
+            description="Internal provenance flag: True when either "
+            "`trajectory_start_{min,max}_ratio` was named by the author rather "
+            "than resolved to its AGENTIC_REPLAY default (0.25 / 0.75). Pinned "
+            "by `_resolve_trajectory_start_explicit` from `model_fields_set` at "
+            "first validation and SERIALIZED so it survives the sweep "
+            "orchestrator's `model_dump` -> subprocess `model_validate` "
+            "round-trip; `model_fields_set` does not, and a resolved-default "
+            "ratio pair would otherwise read as a deliberate t* window on the "
+            "graph-IR path (where an unset window means OFF) and silently "
+            "engage a snapshot chop plus auto-warmup in every sweep cell.",
+        ),
+    ]
+
     burst_phase_starts: Annotated[
         bool,
         Field(
@@ -450,6 +468,27 @@ class BasePhaseConfig(AdaptiveScalePhaseMixin, BaseConfig):
         if self.grace_period is not None and self.duration is None:
             raise ValueError(
                 f"Phase '{self.name}': grace_period requires duration to be set"
+            )
+        return self
+
+    @model_validator(mode="after")
+    def _resolve_trajectory_start_explicit(self) -> Self:
+        """Pin t*-window provenance before it is lost to serialization.
+
+        ``model_fields_set`` is per-instance and does NOT survive a
+        ``model_dump`` -> ``model_validate`` round-trip: every dumped key comes
+        back marked "set". The sweep orchestrator crosses exactly that boundary
+        per cell (``local_executor._prepare_run_artifacts`` writes
+        ``run_config.json``; ``subprocess_runner`` re-validates it), so a graph
+        run whose t* window was never authored would arrive in the subprocess
+        looking deliberate. :func:`resolve_graph_tstar_ratio` would then read
+        0.25 / 0.75 instead of 0.0, engaging a snapshot chop and an auto-warmup
+        phase the top-level invocation never ran.
+        """
+        if "trajectory_start_explicit" not in self.model_fields_set:
+            self.trajectory_start_explicit = bool(
+                {"trajectory_start_min_ratio", "trajectory_start_max_ratio"}
+                & self.model_fields_set
             )
         return self
 
@@ -720,15 +759,27 @@ def resolve_graph_tstar_ratio(phase: BasePhaseConfig, field: str) -> float:
     something deliberately supplied counts -- a user flag, a YAML phase, or a
     scenario auto-fill. A phase type lacking the field resolves to 0.0.
 
-    ``model_fields_set`` is the source of truth, NOT the
-    ``_..._explicitly_set`` flags: those are construction-time snapshots taken
-    by :meth:`BasePhaseConfig._record_agentic_explicit_set_flags` and go stale
-    the moment anything assigns the field (pydantic keeps ``model_fields_set``
-    current, the snapshot does not). They also answer a DIFFERENT question --
+    Deliberateness is read from the SERIALIZED ``trajectory_start_explicit``
+    provenance flag, NOT from ``model_fields_set`` directly.
+    ``model_fields_set`` is per-instance and does not survive ``model_dump`` ->
+    ``model_validate``, which the sweep orchestrator crosses per cell
+    (``local_executor._prepare_run_artifacts`` ->
+    ``subprocess_runner``): every dumped default comes back marked "set", so a
+    run that never asked for a t* window would replay chopped-and-warmed in a
+    sweep cell but full-native standalone. The flag is pinned from
+    ``model_fields_set`` at first validation
+    (:meth:`BasePhaseConfig._resolve_trajectory_start_explicit`) and re-pinned
+    by the one LATER writer, the scenario auto-fill
+    (``scenario.validator._apply_trajectory_ratios``).
+
+    NOT the ``_..._explicitly_set`` flags: those are construction-time
+    snapshots taken by
+    :meth:`BasePhaseConfig._record_agentic_explicit_set_flags` and go stale the
+    moment anything assigns the field. They also answer a DIFFERENT question --
     the scenario validator needs "did the user set this before I ran?", which
     must stay frozen so its conflict check does not fire against its own
-    auto-fills. This asks "is the value deliberate?", so it reads live state and
-    the two subsystems do not share one flag.
+    auto-fills. This asks "is the value deliberate?", so the two subsystems do
+    not share one flag.
 
     Lives here, next to the field, because BOTH graph planes must resolve it by
     the SAME rule: the build-side slot gate
@@ -737,7 +788,7 @@ def resolve_graph_tstar_ratio(phase: BasePhaseConfig, field: str) -> float:
     on one side and this helper on the other makes the two planes disagree on
     whether the window is engaged -- the gate arms while dispatch replays cold.
     """
-    if field not in phase.model_fields_set:
+    if not getattr(phase, "trajectory_start_explicit", False):
         return 0.0
     return getattr(phase, field, None) or 0.0
 
