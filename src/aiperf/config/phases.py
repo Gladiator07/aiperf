@@ -64,6 +64,12 @@ __all__ = [
 # PHASE HIERARCHY
 # =============================================================================
 
+# The t* snapshot-window bounds, whose provenance drives
+# :func:`resolve_graph_tstar_ratio`.
+_TRAJECTORY_START_RATIO_FIELDS = frozenset(
+    {"trajectory_start_min_ratio", "trajectory_start_max_ratio"}
+)
+
 
 class BasePhaseConfig(AdaptiveScalePhaseMixin, BaseConfig):
     """Base configuration shared by all phase types.
@@ -487,10 +493,23 @@ class BasePhaseConfig(AdaptiveScalePhaseMixin, BaseConfig):
         """
         if "trajectory_start_explicit" not in self.model_fields_set:
             self.trajectory_start_explicit = bool(
-                {"trajectory_start_min_ratio", "trajectory_start_max_ratio"}
-                & self.model_fields_set
+                _TRAJECTORY_START_RATIO_FIELDS & self.model_fields_set
             )
         return self
+
+    def __setattr__(self, name: str, value: object) -> None:
+        """Keep the t*-window provenance flag current on later assignment.
+
+        The validator above runs at construction only, so a LATER write (the
+        scenario auto-fill in ``scenario.validator._apply_trajectory_ratios``,
+        or any direct assignment) would otherwise leave the flag reading
+        "never authored" while ``model_fields_set`` says otherwise -- and
+        :func:`resolve_graph_tstar_ratio` reads the flag, because only the flag
+        survives serialization. Assigning a ratio IS authoring the window.
+        """
+        super().__setattr__(name, value)
+        if name in _TRAJECTORY_START_RATIO_FIELDS:
+            super().__setattr__("trajectory_start_explicit", True)
 
     @model_validator(mode="after")
     def _record_agentic_explicit_set_flags(self) -> Self:
@@ -768,9 +787,10 @@ def resolve_graph_tstar_ratio(phase: BasePhaseConfig, field: str) -> float:
     run that never asked for a t* window would replay chopped-and-warmed in a
     sweep cell but full-native standalone. The flag is pinned from
     ``model_fields_set`` at first validation
-    (:meth:`BasePhaseConfig._resolve_trajectory_start_explicit`) and re-pinned
-    by the one LATER writer, the scenario auto-fill
-    (``scenario.validator._apply_trajectory_ratios``).
+    (:meth:`BasePhaseConfig._resolve_trajectory_start_explicit`) and kept
+    current on any later assignment -- e.g. the scenario auto-fill in
+    ``scenario.validator._apply_trajectory_ratios`` -- by
+    :meth:`BasePhaseConfig.__setattr__`.
 
     NOT the ``_..._explicitly_set`` flags: those are construction-time
     snapshots taken by
